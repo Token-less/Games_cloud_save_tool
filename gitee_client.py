@@ -100,6 +100,28 @@ def get_existing_file_sha(token: str, repo: str, remote_path: str, branch: str) 
         raise
 
 
+def list_files(token: str, repo: str, remote_prefix: str, branch: str) -> list[dict]:
+    response = gitee_request(_contents_api_url(repo, remote_prefix, branch, token), "GET")
+    if not isinstance(response, list):
+        return []
+    return [item for item in response if isinstance(item, dict)]
+
+
+def delete_file(token: str, repo: str, remote_path: str, branch: str) -> None:
+    existing_sha = get_existing_file_sha(token, repo, remote_path, branch)
+    if not existing_sha:
+        return
+    payload = json.dumps(
+        {
+            "access_token": token,
+            "sha": existing_sha,
+            "message": f"Delete manual game save {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            "branch": branch,
+        }
+    ).encode("utf-8")
+    gitee_request(_contents_api_url(repo, remote_path, branch, token), "DELETE", data=payload)
+
+
 def upload_file_to_gitee(
     token: str,
     repo: str,
@@ -129,12 +151,21 @@ def upload_file_to_gitee(
 def _download_url_from_response(response: dict, token: str) -> str:
     download_url = str(response.get("download_url", "")).strip()
     if download_url:
-        return download_url
+        return _encode_download_url(download_url)
 
     html_url = str(response.get("html_url", "")).strip()
     if "/blob/" in html_url:
-        return html_url.replace("/blob/", "/raw/", 1)
+        return _encode_download_url(html_url.replace("/blob/", "/raw/", 1))
     raise RuntimeError("Gitee 返回的数据里没有可下载的地址。")
+
+
+def _encode_download_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return parts._replace(
+        path=urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;="),
+        query=urllib.parse.quote(parts.query, safe="%:/?@!$&'()*+,;="),
+        fragment="",
+    ).geturl()
 
 
 def _write_base64_content_to_file(content: str, encoding: str, temp_path: str, emit_progress, status: str) -> bool:

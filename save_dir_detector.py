@@ -171,6 +171,19 @@ GENERIC_GAME_KEYWORD_FRAGMENTS = {
     "crashreporter",
 }
 
+ROMAN_NUMERAL_EQUIVALENTS = {
+    "1": "i",
+    "2": "ii",
+    "3": "iii",
+    "4": "iv",
+    "5": "v",
+    "6": "vi",
+    "7": "vii",
+    "8": "viii",
+    "9": "ix",
+    "10": "x",
+}
+
 EMULATOR_EXECUTABLE_NAMES = {
     "cemu",
     "ryujinx",
@@ -459,6 +472,23 @@ def _direct_save_file_count(folder: Path, max_files: int = 200) -> int:
     return count
 
 
+def _direct_strong_save_file_count(folder: Path, max_files: int = 200) -> int:
+    count = 0
+    scanned = 0
+    try:
+        for item in folder.iterdir():
+            if not item.is_file():
+                continue
+            scanned += 1
+            if item.suffix.casefold() in SAVE_EXTENSIONS:
+                count += 1
+            if scanned >= max_files:
+                break
+    except OSError:
+        return 0
+    return count
+
+
 def _child_id_dirs_with_save_files(folder: Path) -> list[Path]:
     result: list[Path] = []
     try:
@@ -490,6 +520,28 @@ def _child_save_slot_dirs_with_save_files(folder: Path) -> list[Path]:
         if _direct_save_file_count(child) > 0:
             result.append(child)
     return result
+
+
+def _child_save_slot_dirs_with_strong_save_files(folder: Path) -> list[Path]:
+    result: list[Path] = []
+    try:
+        children = [item for item in folder.iterdir() if item.is_dir() and _looks_like_save_slot_directory(item)]
+    except OSError:
+        return result
+    for child in children:
+        if _direct_strong_save_file_count(child) > 0:
+            result.append(child)
+    return result
+
+
+def _nearest_save_slot_ancestor(folder: Path, stop_root: Path) -> Path | None:
+    current = folder
+    while True:
+        if _looks_like_save_slot_directory(current):
+            return current
+        if _candidate_key(current) == _candidate_key(stop_root) or current.parent == current:
+            return None
+        current = current.parent
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -589,6 +641,44 @@ def _split_keywords(value: str, prefer_compact: bool = False) -> set[str]:
     return keywords
 
 
+def _expand_roman_numeric_keywords(keywords: set[str]) -> set[str]:
+    expanded = set(keywords)
+    roman_to_number = {roman: number for number, roman in ROMAN_NUMERAL_EQUIVALENTS.items()}
+
+    for keyword in list(keywords):
+        def replace_number(match: re.Match) -> str:
+            value = match.group(0)
+            return ROMAN_NUMERAL_EQUIVALENTS.get(value, value)
+
+        numeric_variant = re.sub(r"\d+", replace_number, keyword)
+        if numeric_variant != keyword:
+            expanded.add(numeric_variant)
+
+        parts = re.findall(r"[0-9]+|[a-z]+|[\u4e00-\u9fff]+", keyword)
+        if len(parts) <= 1:
+            continue
+        converted_parts: list[str] = []
+        converted = False
+        for part in parts:
+            replacement = roman_to_number.get(part)
+            if replacement is None:
+                converted_parts.append(part)
+                continue
+            converted_parts.append(replacement)
+            converted = True
+        if converted:
+            expanded.add("".join(converted_parts))
+
+    return {
+        keyword for keyword in expanded
+        if len(keyword) >= 2 and not _is_generic_game_keyword(keyword)
+    }
+
+
+def expand_game_keywords(keywords: set[str]) -> set[str]:
+    return _expand_roman_numeric_keywords(keywords)
+
+
 def _nearest_useful_parent_name(path: Path, max_levels: int = 4) -> str:
     current = path.parent
     for _ in range(max_levels):
@@ -602,7 +692,13 @@ def _nearest_useful_parent_name(path: Path, max_levels: int = 4) -> str:
     return ""
 
 
-def build_game_keywords(game_name: str, emulator_path: str, game_root: str, target_title: str = "") -> set[str]:
+def build_game_keywords(
+    game_name: str,
+    emulator_path: str,
+    game_root: str,
+    target_title: str = "",
+    expand_equivalents: bool = True,
+) -> set[str]:
     keywords: set[str] = set()
     if not emulator_path:
         return keywords
@@ -614,6 +710,8 @@ def build_game_keywords(game_name: str, emulator_path: str, game_root: str, targ
     if parent_name:
         keywords.update(_split_keywords(parent_name, prefer_compact=True))
 
+    if expand_equivalents:
+        return _expand_roman_numeric_keywords(keywords)
     return keywords
 
 
@@ -732,6 +830,48 @@ def _add_keyword_tree_save_candidates(
     return added
 
 
+def _add_deep_strong_save_candidates(
+    candidates: dict[str, SaveDirCandidate],
+    keyword_root: Path,
+    source: str,
+    max_depth: int = 12,
+    max_dirs: int = 5000,
+) -> int:
+    added = 0
+    for folder in _walk_candidate_dirs(keyword_root, max_depth=max_depth, max_dirs=max_dirs):
+        if _terminal_bad_hint_score(folder)[0] < 0:
+            continue
+        if _direct_strong_save_file_count(folder) <= 0:
+            continue
+
+        slot_folder = _nearest_save_slot_ancestor(folder, keyword_root)
+        if slot_folder is not None:
+            sibling_slot_dirs = _child_save_slot_dirs_with_strong_save_files(slot_folder.parent)
+            if len(sibling_slot_dirs) >= 2:
+                reason = "强存档文件深扫发现多个同级 ID 或槽位目录，推荐父目录避免遗漏账号或槽位"
+                _add_candidate(candidates, slot_folder.parent, 230, source, reason)
+                added += 1
+                continue
+
+            reason = "强存档文件深扫命中 ID 或槽位目录，推荐实际存档目录"
+            _add_candidate(candidates, slot_folder, 220, source, reason)
+            added += 1
+            continue
+
+        sibling_slot_dirs = _child_save_slot_dirs_with_strong_save_files(folder)
+        if len(sibling_slot_dirs) >= 2:
+            reason = "强存档文件深扫发现多个同级 ID 或槽位子目录，推荐父目录避免遗漏账号或槽位"
+            _add_candidate(candidates, folder, 230, source, reason)
+            added += 1
+            continue
+
+        reason = "强存档文件深扫命中目录"
+        _add_candidate(candidates, folder, 160, source, reason)
+        added += 1
+
+    return added
+
+
 def _apply_reference_scoring(
     candidates: list[SaveDirCandidate],
     context: dict[str, str],
@@ -843,6 +983,8 @@ def _build_game_root_candidates(emulator_path: str, game_keywords: set[str]) -> 
     roots = keyword_roots or install_roots[:1]
     for root in roots:
         _add_keyword_tree_save_candidates(candidates, root, "游戏目录搜索", 80, max_depth=6, max_dirs=1800)
+    for root in keyword_roots:
+        _add_deep_strong_save_candidates(candidates, root, "游戏目录强存档深扫")
     return list(candidates.values())
 
 

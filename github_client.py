@@ -87,6 +87,23 @@ def get_existing_file_sha(token: str, repo: str, remote_path: str, branch: str) 
         raise
 
 
+def list_files(token: str, repo: str, remote_prefix: str, branch: str) -> list[dict]:
+    response = github_request(token, "GET", contents_api_url(repo, remote_prefix, branch))
+    if not isinstance(response, list):
+        return []
+    return [item for item in response if isinstance(item, dict)]
+
+
+def delete_file(token: str, repo: str, remote_path: str, branch: str) -> None:
+    existing_sha = get_existing_file_sha(token, repo, remote_path, branch)
+    if not existing_sha:
+        return
+    payload = json.dumps(
+        {"message": f"Delete manual game save {time.strftime('%Y-%m-%d %H:%M:%S')}", "sha": existing_sha, "branch": branch}
+    ).encode("utf-8")
+    github_request(token, "DELETE", contents_api_url(repo, remote_path, branch), data=payload)
+
+
 def put_file_to_github(
     token: str,
     repo: str,

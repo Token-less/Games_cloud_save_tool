@@ -37,3 +37,9 @@ class GiteeProvider(StorageProvider):
 
     def download_file(self, token: str, repo: str, remote_path: str, branch: str, emit_progress: ProgressCallback) -> str:
         return gitee_client.download_file(token, repo, remote_path, branch, emit_progress)
+
+    def list_files(self, token: str, repo: str, remote_prefix: str, branch: str) -> list[dict]:
+        return gitee_client.list_files(token, repo, remote_prefix, branch)
+
+    def delete_file(self, token: str, repo: str, remote_path: str, branch: str) -> None:
+        gitee_client.delete_file(token, repo, remote_path, branch)

@@ -1,21 +1,27 @@
 import ctypes
+from ctypes import wintypes
+import base64
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import QAbstractNativeEventFilter, QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
+    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -26,12 +32,15 @@ from PyQt5.QtWidgets import (
 
 from config import load_config, save_config, update_current_game_id
 from cloud_sync_service import (
+    create_manual_snapshot,
+    manual_cooldown,
+    upload_manual_snapshot,
     download_game,
     get_remote_info as service_get_remote_info,
     update_game_metadata,
     upload_game_archive,
 )
-from constants import APP_DATA_DIR_NAME, CONFIG_FILE_NAME
+from constants import APP_DATA_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_MANUAL_HOTKEY
 from providers import provider_type_from_config
 from save_manager import snapshot_save_directory
 from utils import default_device_name, now_text, parse_transfer_status, remote_zip_path_from_game_name, remote_zip_path_from_input
@@ -298,6 +307,7 @@ def build_default_config() -> dict:
                 "remote_zip_path": remote_zip_path_from_game_name("Game1"),
                 "emulator_path": "",
                 "target_window": None,
+                "manual_hotkey": DEFAULT_MANUAL_HOTKEY,
                 "pending_restore": None,
                 "detect_type": "manual",
                 "last_uploaded_at": "",
@@ -363,6 +373,9 @@ def normalize_config(saved: dict) -> dict:
                     "remote_zip_path": remote_zip_path,
                     "emulator_path": str(item.get("emulator_path", "")),
                     "target_window": normalize_target_window(item.get("target_window")),
+                    "manual_hotkey": str(item.get("manual_hotkey", DEFAULT_MANUAL_HOTKEY)) or DEFAULT_MANUAL_HOTKEY,
+                    "quick_upload": bool(item.get("quick_upload", True)),
+                    "quick_remark": bool(item.get("quick_remark", False)),
                     "pending_restore": normalize_pending_restore_state(item.get("pending_restore")),
                     "detect_type": str(item.get("detect_type", "manual")),
                     "last_uploaded_at": str(item.get("last_uploaded_at", "")),
@@ -622,6 +635,68 @@ class UploadPromptDialog(QDialog):
         self.accept()
 
 
+class ManualSnapshotPromptDialog(QDialog):
+    def __init__(self, game: dict) -> None:
+        super().__init__(None)
+        self.setWindowTitle("创建手动存档")
+        self.setWindowFlags(Qt.WindowTitleHint | Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint)
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel(f"当前游戏：{game['name']}"))
+        layout.addWidget(QLabel("备注（可选）："))
+        self.remark_edit = QLineEdit()
+        self.remark_edit.setPlaceholderText("可以不填写")
+        layout.addWidget(self.remark_edit)
+        self.screenshot_check = QCheckBox("截取当前监听窗口快照")
+        self.screenshot_check.setChecked(True)
+        layout.addWidget(self.screenshot_check)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        confirm = QPushButton("创建手动存档")
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(self.reject)
+        confirm.clicked.connect(self.accept)
+
+    def values(self) -> tuple[str, bool]:
+        return self.remark_edit.text().strip(), self.screenshot_check.isChecked()
+
+
+class ManualSnapshotWorker(QObject):
+    progress_changed = pyqtSignal(int, str)
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, config_data: dict, game_id: str, remark: str, screenshot_path: str) -> None:
+        super().__init__()
+        self.config_data = config_data
+        self.game_id = game_id
+        self.remark = remark
+        self.screenshot_path = screenshot_path
+
+    def emit_progress(self, value: float, status: str) -> None:
+        self.progress_changed.emit(int(max(0, min(100, value))), status)
+
+    def run(self) -> None:
+        try:
+            result = create_manual_snapshot(
+                self.config_data,
+                self.game_id,
+                self.remark,
+                self.screenshot_path,
+                self.emit_progress,
+                data_dir=resolve_data_dir(),
+            )
+            self.finished.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ProgressDialog(QDialog):
     def __init__(self, title: str, status: str) -> None:
         super().__init__(None)
@@ -865,7 +940,7 @@ def run_worker_dialog(worker: QObject, title: str, initial_status: str) -> tuple
     if hasattr(worker, "failed"):
         def on_failed(message: str):
             result_holder["ok"] = False
-            result_holder["message"] = message
+            result_holder["payload"] = message
             dialog.reject()
 
         worker.failed.connect(on_failed)
@@ -976,16 +1051,247 @@ def wait_for_target_window(game: dict, target_window: dict) -> int:
             launcher_tray.set_phase("idle")
 
 
-def wait_for_window_close(hwnd: int) -> bool:
+def _parse_hotkey(value: str) -> tuple[int, int]:
+    modifiers = 0
+    key_code = 0
+    names = {
+        "CTRL": 0x11,
+        "CONTROL": 0x11,
+        "SHIFT": 0x10,
+        "ALT": 0x12,
+        "ESC": 0x1B,
+        "SPACE": 0x20,
+    }
+    for token in str(value or DEFAULT_MANUAL_HOTKEY).upper().replace(" ", "").split("+"):
+        if token in {"CTRL", "CONTROL"}:
+            modifiers |= 0x0002
+        elif token == "SHIFT":
+            modifiers |= 0x0004
+        elif token == "ALT":
+            modifiers |= 0x0001
+        elif token in names:
+            key_code = names[token]
+        elif len(token) == 1:
+            key_code = ord(token)
+        elif token.startswith("F") and token[1:].isdigit():
+            number = int(token[1:])
+            if 1 <= number <= 12:
+                key_code = 0x70 + number - 1
+    return modifiers, key_code
+
+
+class QuickSaveHotkey(QAbstractNativeEventFilter):
+    identifier = 0x4753
+
+    def __init__(self):
+        super().__init__()
+        self.pending = False
+
+    def nativeEventFilter(self, event_type, message):
+        if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam == self.identifier:
+                self.pending = True
+                return True, 0
+        return False, 0
+
+
+def _capture_window_snapshot(hwnd: int) -> str:
+    screen = QApplication.primaryScreen()
+    if screen is None or not hwnd:
+        return ""
+    pixmap = screen.grabWindow(hwnd)
+    if pixmap.isNull():
+        return ""
+    fd, path = tempfile.mkstemp(prefix="games_manual_snapshot_", suffix=".png")
+    os.close(fd)
+    if not pixmap.save(path, "PNG"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return ""
+    return path
+
+
+def _game_screen(hwnd: int):
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
+            ("flags", wintypes.DWORD), ("device", wintypes.WCHAR * 32),
+        ]
+
+    monitor_from_window = user32.MonitorFromWindow
+    monitor_from_window.argtypes = [wintypes.HWND, wintypes.DWORD]
+    monitor_from_window.restype = wintypes.HANDLE
+    monitor = monitor_from_window(hwnd, 2)
+    info = MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    if monitor and user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+        for screen in QApplication.screens():
+            if screen.name().casefold() == info.device.casefold():
+                return screen
+    return QApplication.primaryScreen()
+
+
+def _raise_quick_popup(widget, *, activate: bool) -> None:
+    handle = ctypes.c_void_p(int(widget.winId()))
+    flags = 0x0001 | 0x0002 | (0 if activate else 0x0010)
+    user32.SetWindowPos(handle, ctypes.c_void_p(-1), 0, 0, 0, 0, flags)
+    if activate:
+        widget.activateWindow()
+
+
+_quick_notices: set[QLabel] = set()
+
+
+def _show_quick_save_notice(message: str, screen, *, duration: int | None = 2000):
+    text = f"{message} · {time.strftime('%H:%M')}" if duration is not None else message
+    notice = QLabel(text, None,
+                    Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+    notice.setAttribute(Qt.WA_ShowWithoutActivating)
+    notice.setStyleSheet("background: #23384a; color: white; padding: 12px 20px; border-radius: 6px;")
+    notice.adjustSize()
+    notice.winId()
+    notice.windowHandle().setScreen(screen)
+    area = screen.availableGeometry()
+    notice.move(area.center().x() - notice.width() // 2, area.top() + 36)
+    notice.show()
+    _raise_quick_popup(notice, activate=False)
+    _quick_notices.add(notice)
+
+    def dismiss() -> None:
+        notice.close()
+        _quick_notices.discard(notice)
+        notice.deleteLater()
+
+    if duration is not None:
+        QTimer.singleShot(duration, dismiss)
+    return dismiss
+
+
+def _ask_quick_save_remark(screen) -> str | None:
+    dialog = QDialog(None, Qt.Dialog | Qt.WindowStaysOnTopHint)
+    dialog.setWindowTitle("快速存档备注")
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel("请输入备注"))
+    entry = QLineEdit()
+    layout.addWidget(entry)
+    buttons = QHBoxLayout()
+    confirm = QPushButton("确认")
+    cancel = QPushButton("取消")
+    confirm.setEnabled(False)
+    entry.textChanged.connect(lambda text: confirm.setEnabled(bool(text.strip())))
+    confirm.clicked.connect(dialog.accept)
+    cancel.clicked.connect(dialog.reject)
+    buttons.addWidget(confirm)
+    buttons.addWidget(cancel)
+    layout.addLayout(buttons)
+    entry.setFocus()
+    dialog.adjustSize()
+    dialog.winId()
+    dialog.windowHandle().setScreen(screen)
+    dialog.move(screen.availableGeometry().center() - dialog.rect().center())
+    QTimer.singleShot(0, lambda: _raise_quick_popup(dialog, activate=True))
+    return entry.text().strip() if dialog.exec_() == QDialog.Accepted else None
+
+
+def _report_quick_upload(future, config_data: dict, screen) -> None:
+    if launcher_exit_requested():
+        return
+    error = future.exception()
+    if error is not None:
+        _show_quick_save_notice("上传失败，本地副本已保留", screen)
+    elif provider_type_from_config(config_data) == "onedrive":
+        _show_quick_save_notice("存档成功，等待 OneDrive 同步", screen)
+    else:
+        _show_quick_save_notice("存档并上传成功", screen)
+
+
+def create_manual_snapshot_from_launcher(config_data: dict, game: dict, hwnd: int, uploads) -> None:
+    game_id = str(game["id"])
+    data_dir = resolve_data_dir()
+    if launcher_exit_requested() or manual_cooldown(data_dir, game_id):
+        return
+    screen = _game_screen(hwnd)
+    remark = _ask_quick_save_remark(screen) if game.get("quick_remark", False) else ""
+    if remark is None or launcher_exit_requested() or not user32.IsWindow(hwnd):
+        return
+    dismiss = _show_quick_save_notice("正在保存本地副本…", screen, duration=None)
+    screenshot_path = ""
+    if launcher_tray is not None:
+        launcher_tray.set_phase("syncing")
+    try:
+        QApplication.processEvents()
+        screenshot_path = _capture_window_snapshot(hwnd)
+        future = _quick_save_pool.submit(
+            create_manual_snapshot, config_data, game_id, remark, screenshot_path, data_dir=data_dir
+        )
+        while not future.done():
+            pump_ui(0.03)
+        payload = future.result()
+    except Exception:
+        _show_quick_save_notice("快速存档失败", screen)
+        return
+    finally:
+        dismiss()
+        if launcher_tray is not None:
+            launcher_tray.set_phase("monitoring")
+        if screenshot_path:
+            Path(screenshot_path).unlink(missing_ok=True)
+    if game.get("quick_upload", True):
+        dismiss_upload = _show_quick_save_notice("本地存档已保存，正在上传…", screen, duration=None)
+        future = _quick_upload_pool.submit(upload_manual_snapshot, config_data, game_id, data_dir, payload)
+        uploads.append((future, screen.name(), dismiss_upload))
+    else:
+        _show_quick_save_notice("存档成功", screen)
+
+
+_quick_upload_pool = ThreadPoolExecutor(max_workers=1)
+_quick_save_pool = ThreadPoolExecutor(max_workers=1)
+
+
+def wait_for_window_close(hwnd: int, config_data: dict, game: dict) -> bool:
     if launcher_tray is not None:
         launcher_tray.set_phase("monitoring")
+    app = QApplication.instance()
+    receiver = QuickSaveHotkey()
+    shortcut = str(game.get("manual_hotkey", DEFAULT_MANUAL_HOTKEY))
+    modifiers, key = _parse_hotkey(shortcut)
+    registered = bool(key and user32.RegisterHotKey(None, receiver.identifier, modifiers | 0x4000, key))
+    if registered:
+        app.installNativeEventFilter(receiver)
+    else:
+        _show_quick_save_notice(f"无法启用 {shortcut}，请在存档设置中更换快捷键", _game_screen(hwnd))
+    uploads = []
     try:
         while user32.IsWindow(hwnd):
             if launcher_exit_requested():
                 return False
-            pump_ui()
+            if receiver.pending:
+                receiver.pending = False
+                create_manual_snapshot_from_launcher(config_data, game, hwnd, uploads)
+                receiver.pending = False
+            for future, screen_name, dismiss in uploads[:]:
+                if future.done():
+                    uploads.remove((future, screen_name, dismiss))
+                    dismiss()
+                    screen = next((s for s in QApplication.screens() if s.name() == screen_name), QApplication.primaryScreen())
+                    _report_quick_upload(future, config_data, screen)
+            pump_ui(0.08)
         return not launcher_exit_requested()
     finally:
+        if registered:
+            user32.UnregisterHotKey(None, receiver.identifier)
+            app.removeNativeEventFilter(receiver)
+        if uploads and launcher_tray is not None:
+            launcher_tray.set_phase("syncing")
+        for future, screen_name, dismiss in uploads:
+            while not future.done():
+                pump_ui()
+            dismiss()
+            screen = next((s for s in QApplication.screens() if s.name() == screen_name), QApplication.primaryScreen())
+            _report_quick_upload(future, config_data, screen)
         if launcher_tray is not None:
             launcher_tray.set_phase("idle")
 
@@ -1095,7 +1401,8 @@ def run_upload_with_retry(config_data: dict, game: dict) -> bool:
         if launcher_exit_requested():
             return False
         if ok and isinstance(payload, dict):
-            show_timed_info("上传成功", str(payload["message"]), 2000)
+            title = "写入完成" if provider_type_from_config(config_data) == "onedrive" else "上传成功"
+            show_timed_info(title, str(payload["message"]), 2000)
             return True
         if ask_retry_or_skip("Metadata 更新失败", str(payload)):
             continue
@@ -1179,7 +1486,7 @@ def launch_monitor_then_sync(config_data: dict, fixed_game_id: str | None = None
     if not hwnd:
         show_timed_info("已取消", "已取消目标窗口监控。", 2000)
         return 0
-    if not wait_for_window_close(hwnd):
+    if not wait_for_window_close(hwnd, config_data, launch_game):
         return 0
 
     current_snapshot = snapshot_save_directory(save_dir)

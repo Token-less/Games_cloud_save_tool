@@ -3,11 +3,13 @@ from __future__ import annotations
 from .base import StorageProvider
 from .gitee_provider import GiteeProvider
 from .github_provider import GitHubProvider
+from .onedrive_provider import OneDriveProvider
 
 
 PROVIDER_TYPES = {
     "github": GitHubProvider,
     "gitee": GiteeProvider,
+    "onedrive": OneDriveProvider,
 }
 
 

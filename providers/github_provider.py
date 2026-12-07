@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from github_client import download_file, get_download_url, get_existing_file_sha, get_remote_metadata, put_file_to_github
+from github_client import delete_file, download_file, get_download_url, get_existing_file_sha, get_remote_metadata, list_files, put_file_to_github
 
 from .base import ProgressCallback, StorageProvider
 
@@ -29,3 +29,9 @@ class GitHubProvider(StorageProvider):
 
     def download_file(self, token: str, repo: str, remote_path: str, branch: str, emit_progress: ProgressCallback) -> str:
         return download_file(get_download_url(token, repo, remote_path, branch), emit_progress)
+
+    def list_files(self, token: str, repo: str, remote_prefix: str, branch: str) -> list[dict]:
+        return list_files(token, repo, remote_prefix, branch)
+
+    def delete_file(self, token: str, repo: str, remote_path: str, branch: str) -> None:
+        delete_file(token, repo, remote_path, branch)

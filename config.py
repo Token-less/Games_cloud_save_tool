@@ -94,6 +94,13 @@ def load_config(config_path: Path) -> dict:
         data = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return {}
+        profiles = data.get("cloud_profiles")
+        if not isinstance(profiles, dict):
+            profiles = {}
+        for profile in profiles.values():
+            if isinstance(profile, dict):
+                _with_unprotected_token(profile)
+        data["cloud_profiles"] = {key: value for key, value in profiles.items() if isinstance(value, dict)}
         return _with_unprotected_token(data)
     except (OSError, json.JSONDecodeError):
         return {}
@@ -102,6 +109,11 @@ def load_config(config_path: Path) -> dict:
 def save_config(config_path: Path, data: dict) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     stored = _with_protected_token(data)
+    if isinstance(stored.get("cloud_profiles"), dict):
+        stored["cloud_profiles"] = {
+            key: _with_protected_token(profile)
+            for key, profile in stored["cloud_profiles"].items() if isinstance(profile, dict)
+        }
     config_path.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

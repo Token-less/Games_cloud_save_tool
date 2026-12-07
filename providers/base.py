@@ -42,3 +42,12 @@ class StorageProvider(ABC):
     @abstractmethod
     def download_file(self, token: str, repo: str, remote_path: str, branch: str, emit_progress: ProgressCallback) -> str:
         raise NotImplementedError
+
+    def list_files(self, token: str, repo: str, remote_prefix: str, branch: str) -> list[dict]:
+        raise NotImplementedError
+
+    def delete_file(self, token: str, repo: str, remote_path: str, branch: str) -> None:
+        raise NotImplementedError
+
+    def get_quota(self) -> dict:
+        return {}

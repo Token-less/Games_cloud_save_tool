@@ -1,4 +1,7 @@
 import ctypes
+from ctypes import wintypes
+import base64
+import json
 import os
 import queue
 import re
@@ -6,15 +9,21 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+import tempfile
+from difflib import SequenceMatcher
+from pathlib import Path, PureWindowsPath
+from portable_config import portable_payload, prepare_import, valid_cloud_path
 
-from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtGui import QFont, QIcon
+from PyQt5.QtCore import QEvent, QFileInfo, QPoint, QRect, QSize, QTimer, Qt
+from windows_folder_picker import desktop_directory, pick_folder
+from PyQt5.QtGui import QColor, QFont, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
+    QFileIconProvider,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -25,22 +34,44 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QProgressDialog,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
-    QSplitter,
+    QStackedWidget,
+    QStyledItemDelegate,
+    QStyle,
+    QStyleOptionViewItem,
     QTabWidget,
+    QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from config import load_config, save_config
-from cloud_sync_service import download_game, get_remote_info, rollback_game, upload_game
-from constants import APP_DATA_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_GAME_ID
+from cloud_sync_service import (
+    create_manual_snapshot,
+    delete_automatic_save,
+    delete_manual_snapshot,
+    delete_local_manual_snapshot,
+    download_game,
+    get_remote_info,
+    cloud_list_configs,
+    list_platform_saves,
+    manual_cooldown,
+    manual_copy_lock,
+    restore_manual_snapshot,
+    rollback_game,
+    upload_game,
+)
+from constants import APP_DATA_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_GAME_ID, DEFAULT_MANUAL_HOTKEY
 from providers import normalized_repo_name, provider_display_name, provider_type_from_config
+import onedrive_client
 from save_dir_detector import (
     SaveDirCandidate,
     build_change_candidates,
@@ -49,6 +80,7 @@ from save_dir_detector import (
     build_reference_candidates,
     collect_scan_roots,
     diff_snapshots,
+    expand_game_keywords,
     fixed_drive_roots,
     merge_candidates,
     take_snapshot,
@@ -119,13 +151,40 @@ def calculate_main_window_metrics(available_width: int, available_height: int, d
     }
 
 
+def sort_target_windows(candidates: list[dict], program_path: str) -> list[dict]:
+    expected = PureWindowsPath(program_path.strip()).stem.casefold()
+    if not expected:
+        return candidates
+
+    def priority(item: dict) -> tuple[int, float]:
+        name = PureWindowsPath(str(item.get("process_name") or "")).stem.casefold()
+        if name == expected:
+            return 2, 1.0
+        similarity = SequenceMatcher(None, expected, name).ratio()
+        return (1, similarity) if similarity >= 0.6 else (0, 0.0)
+
+    return sorted(candidates, key=priority, reverse=True)
+
+
+class DwmThumbnailProperties(ctypes.Structure):
+    _fields_ = [
+        ("flags", wintypes.DWORD),
+        ("destination", wintypes.RECT),
+        ("source", wintypes.RECT),
+        ("opacity", wintypes.BYTE),
+        ("visible", wintypes.BOOL),
+        ("client_only", wintypes.BOOL),
+    ]
+
+
 class TargetWindowSelectionDialog(QDialog):
     def __init__(self, parent: QWidget | None, window_items: list[dict]) -> None:
         super().__init__(parent)
         self.setWindowTitle("选择目标窗口")
         self.setModal(True)
-        self.setMinimumWidth(720)
-        self.setMinimumHeight(460)
+        self.setMinimumSize(360, 230)
+        available = self.screen().availableGeometry()
+        self.resize(min(720, available.width() - 32), min(460, available.height() - 56))
         self._window_items = window_items
         self.selected_window: dict | None = None
 
@@ -137,21 +196,25 @@ class TargetWindowSelectionDialog(QDialog):
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        self.window_list = QListWidget()
-        self.window_list.setObjectName("TargetWindowList")
-        for item in window_items:
-            title = item["title"] or "无标题窗口"
-            display_text = f"{title} ({item['process_name']})"
-            row = QListWidgetItem(display_text)
-            row.setData(Qt.UserRole, item)
-            self.window_list.addItem(row)
-        self.window_list.itemDoubleClicked.connect(self._accept_selection)
-        self.window_list.currentItemChanged.connect(self._refresh_selection_tip)
-        layout.addWidget(self.window_list, 1)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setWordWrap(True)
+        self.preview.setMinimumHeight(120)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.preview.setStyleSheet("background: #f4f8fc; border: 1px solid #c5d6e6; border-radius: 8px;")
+        self.thumbnail = ctypes.c_void_p()
+        self.dwm = ctypes.windll.dwmapi
+        layout.addWidget(self.preview, 1)
 
-        self.selection_tip = QLabel("请选择一个窗口后点击“确定”。")
-        self.selection_tip.setWordWrap(True)
-        layout.addWidget(self.selection_tip)
+        window_row = QHBoxLayout()
+        window_row.addWidget(QLabel("窗口"))
+        self.window_combo = QComboBox()
+        self.window_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.window_combo.setMinimumContentsLength(18)
+        for item in window_items:
+            self.window_combo.addItem(f"[{item['process_name']}] {item['title'] or '无标题窗口'}", item)
+        window_row.addWidget(self.window_combo, 1)
+        layout.addLayout(window_row)
 
         button_row = QHBoxLayout()
         button_row.addStretch(1)
@@ -168,25 +231,98 @@ class TargetWindowSelectionDialog(QDialog):
         self.confirm_button.clicked.connect(self._accept_selection)
         self.cancel_button.clicked.connect(self.reject)
 
-        if window_items:
-            self.window_list.setCurrentRow(0)
+        self.window_combo.currentIndexChanged.connect(self._refresh_preview)
 
-    def _refresh_selection_tip(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
-        if current is None:
-            self.selection_tip.setText("请选择一个窗口后点击“确定”。")
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._refresh_preview)
+
+    def _release_preview(self) -> None:
+        if self.thumbnail:
+            self.dwm.DwmUnregisterThumbnail(self.thumbnail)
+            self.thumbnail = ctypes.c_void_p()
+
+    def hideEvent(self, event) -> None:
+        self._release_preview()
+        super().hideEvent(event)
+
+    def _refresh_preview(self) -> None:
+        self._release_preview()
+        if not self.isVisible():
             return
-        item = current.data(Qt.UserRole)
-        self.selection_tip.setText(
-            f"已选窗口：{item['title'] or '无标题窗口'}\n"
-            f"进程：{item['process_name']}　类名：{item['class_name']}"
-        )
+        item = self.window_combo.currentData()
+        hwnd = int(item.get("hwnd") or 0) if item else 0
+        if hwnd and self.dwm.DwmRegisterThumbnail(
+            ctypes.c_void_p(int(self.winId())), ctypes.c_void_p(hwnd), ctypes.byref(self.thumbnail)
+        ) == 0:
+            self._position_preview()
+        else:
+            self.preview.setText(
+                "Windows 无法提供此窗口的预览。请恢复该窗口后重试。"
+                if item else "没有可选窗口，请刷新列表。"
+            )
+
+    def _position_preview(self) -> None:
+        if not self.thumbnail:
+            return
+        source = wintypes.SIZE()
+        if self.dwm.DwmQueryThumbnailSourceSize(self.thumbnail, ctypes.byref(source)) == 0 and source.cx > 0 and source.cy > 0:
+            origin = self.preview.mapTo(self, QPoint(0, 0))
+            area = QRect(origin, self.preview.size()).adjusted(8, 8, -8, -8)
+            scaled = QSize(source.cx, source.cy).scaled(area.size(), Qt.KeepAspectRatio)
+            if scaled.width() > 0 and scaled.height() > 0:
+                left = area.x() + (area.width() - scaled.width()) // 2
+                top = area.y() + (area.height() - scaled.height()) // 2
+                scale = self.devicePixelRatioF()
+                rect = wintypes.RECT(*(round(value * scale) for value in
+                                      (left, top, left + scaled.width(), top + scaled.height())))
+                properties = DwmThumbnailProperties(0x01 | 0x04 | 0x08, rect, wintypes.RECT(), 255, True, False)
+                if self.dwm.DwmUpdateThumbnailProperties(self.thumbnail, ctypes.byref(properties)) == 0:
+                    self.preview.clear()
+                    return
+        self._release_preview()
+        self.preview.setText("Windows 无法显示此窗口的预览。请恢复该窗口后重试。")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "thumbnail"):
+            self._position_preview()
 
     def _accept_selection(self) -> None:
-        current = self.window_list.currentItem()
-        if current is None:
-            return
-        self.selected_window = current.data(Qt.UserRole)
-        self.accept()
+        current = self.window_combo.currentData()
+        if current is not None:
+            self.selected_window = current
+            self.accept()
+
+
+class ManualSnapshotDialog(QDialog):
+    def __init__(self, parent: QWidget | None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("创建手动存档")
+        self.setModal(True)
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("备注（可选）："))
+        self.remark_edit = QLineEdit()
+        self.remark_edit.setPlaceholderText("例如：BOSS 前、第一章结束")
+        layout.addWidget(self.remark_edit)
+        self.screenshot_check = QCheckBox("截取当前监听窗口快照")
+        self.screenshot_check.setChecked(True)
+        layout.addWidget(self.screenshot_check)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        confirm = QPushButton("创建手动存档")
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(self.reject)
+        confirm.clicked.connect(self.accept)
+
+    def values(self) -> tuple[str, bool]:
+        return self.remark_edit.text().strip(), self.screenshot_check.isChecked()
 
 
 class SaveDirectoryDetectDialog(QDialog):
@@ -207,7 +343,15 @@ class SaveDirectoryDetectDialog(QDialog):
             str(game.get("game_root_path", "")),
             str(target_window.get("title_keyword", "")),
         )
-        self.match_keywords = sorted(self.game_keywords)
+        self.match_keywords = sorted(
+            build_game_keywords(
+                str(game.get("name", "")),
+                str(game.get("emulator_path", "")),
+                str(game.get("game_root_path", "")),
+                str(target_window.get("title_keyword", "")),
+                expand_equivalents=False,
+            )
+        )
         self.selected_directory = ""
 
         layout = QVBoxLayout(self)
@@ -310,13 +454,16 @@ class SaveDirectoryDetectDialog(QDialog):
             seen.add(value)
         return normalized
 
+    def _expanded_match_keywords(self) -> list[str]:
+        return sorted(expand_game_keywords(set(self._normalized_match_keywords())))
+
     def _refresh_keyword_list(self) -> None:
         self.keyword_list.clear()
         for keyword in self._normalized_match_keywords():
             self.keyword_list.addItem(keyword)
 
     def _candidate_matches_keywords(self, candidate: SaveDirCandidate) -> bool:
-        keywords = self._normalized_match_keywords()
+        keywords = self._expanded_match_keywords()
         if not keywords:
             return True
         path_text = str(candidate.folder).casefold()
@@ -499,7 +646,7 @@ class SaveDirectoryDetectDialog(QDialog):
         self._scan_save_candidates(fixed_drive_roots(), "全盘扫描")
 
     def _scan_save_candidates(self, roots: list[Path], title: str) -> None:
-        keywords = set(self._normalized_match_keywords())
+        keywords = set(self._expanded_match_keywords())
         if not keywords:
             QMessageBox.warning(self, "缺少关键词", "请先添加至少一个游戏名匹配关键词，再进行磁盘扫描。")
             return
@@ -507,24 +654,36 @@ class SaveDirectoryDetectDialog(QDialog):
             QMessageBox.warning(self, "无法扫描", "没有找到可扫描的位置。")
             return
 
-        progress = QProgressDialog("正在扫描候选目录...", "取消", 0, 0, self)
-        progress.setWindowTitle(title)
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.show()
+        scan_dialog = QDialog(self)
+        scan_dialog.setWindowTitle(title)
+        scan_dialog.setWindowModality(Qt.ApplicationModal)
+        scan_layout = QVBoxLayout(scan_dialog)
+        scan_layout.setContentsMargins(18, 16, 18, 16)
+        scan_layout.setSpacing(12)
+        scan_label = QLabel("正在扫描中...")
+        scan_label.setAlignment(Qt.AlignCenter)
+        scan_layout.addWidget(scan_label)
+        cancel_button = QPushButton("取消")
+        cancel_row = QHBoxLayout()
+        cancel_row.addStretch(1)
+        cancel_row.addWidget(cancel_button)
+        scan_layout.addLayout(cancel_row)
+        scan_canceled = {"value": False}
+        cancel_button.clicked.connect(lambda: scan_canceled.__setitem__("value", True))
+        scan_dialog.rejected.connect(lambda: scan_canceled.__setitem__("value", True))
+        scan_dialog.show()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         QApplication.processEvents()
 
-        def update_progress(scanned: int, current_path: str) -> bool:
-            progress.setLabelText(f"已扫描目录：{scanned}\n当前：{current_path}")
+        def update_progress(_scanned: int, _current_path: str) -> bool:
             QApplication.processEvents()
-            return not progress.wasCanceled()
+            return not scan_canceled["value"]
 
         try:
             scan_candidates = build_deep_scan_candidates(roots, keywords, update_progress)
         finally:
             QApplication.restoreOverrideCursor()
-            progress.close()
+            scan_dialog.close()
 
         if not scan_candidates:
             QMessageBox.information(self, "未找到", "没有在所选位置找到匹配关键词和存档特征的候选目录。")
@@ -573,6 +732,17 @@ class SaveDirectoryDetectDialog(QDialog):
             return
         self.selected_directory = str(path)
         self.accept()
+
+
+class GameLibraryDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index) -> None:
+        if index.row() == 0:
+            painter.save()
+            painter.setPen(QColor("#c5d6e6"))
+            painter.setBrush(QColor("#f8fbfe"))
+            painter.drawRoundedRect(option.rect.adjusted(0, 0, -1, -1), 9, 9)
+            painter.restore()
+        super().paint(painter, option, index)
 
 
 class GamesCloudSaveApp(QMainWindow):
@@ -626,6 +796,8 @@ class GamesCloudSaveApp(QMainWindow):
         detected_path = str(current_game.get("save_path", ""))
         self.local_info_cache: dict | None = None
         self.remote_info_cache: dict | None = None
+        self.manual_snapshots: list[dict] = []
+        self.manual_operation: str = ""
         self.pending_restore_state = self._normalize_pending_restore_state(current_game.get("pending_restore"))
 
         self._build_ui(
@@ -678,7 +850,7 @@ class GamesCloudSaveApp(QMainWindow):
 
         title = QLabel("游戏云存档")
         title.setObjectName("TitleLabel")
-        self.status_label = QLabel("需要修改仓库或目录时，可切到设置页。")
+        self.status_label = QLabel("选择游戏图标管理单独设置，在云存储页面管理云端方式。")
         self.status_label.setWordWrap(True)
         self.status_label.setObjectName("SecondaryLabel")
         header_layout.addWidget(title)
@@ -687,18 +859,20 @@ class GamesCloudSaveApp(QMainWindow):
         root_layout.addWidget(header_card)
 
         self.notebook = QTabWidget()
-        root_layout.addWidget(self.notebook, 0)
-        root_layout.addStretch(1)
+        root_layout.addWidget(self.notebook, 1)
 
         self.overview_tab = QWidget()
         self.settings_tab = QWidget()
-        self.game_settings_tab = QWidget()
-        self.notebook.addTab(self.overview_tab, "概览")
-        self.notebook.addTab(self.settings_tab, "云仓库设置")
-        self.notebook.addTab(self.game_settings_tab, "游戏设置")
+        self.notebook.addTab(self.overview_tab, "游戏")
+        cloud_scroll = QScrollArea()
+        cloud_scroll.setWidgetResizable(True)
+        cloud_scroll.setFrameShape(QFrame.NoFrame)
+        cloud_scroll.setWidget(self.settings_tab)
+        self.notebook.addTab(cloud_scroll, "云存储")
 
         self._build_overview_tab()
         self._build_settings_tab(provider_type, token, repo, emulator_path, game_root, save_path)
+        self._refresh_provider_ui()
         self._populate_game_selector(games, current_game_id)
         self._refresh_target_window_label()
         self.log_text = QPlainTextEdit()
@@ -711,49 +885,72 @@ class GamesCloudSaveApp(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(14)
         layout.setAlignment(Qt.AlignTop)
+        self.game_pages = QStackedWidget()
+        layout.setAlignment(Qt.Alignment())
+        layout.addWidget(self.game_pages)
+        library = QWidget()
+        library_layout = QVBoxLayout(library)
+        self.game_library_label = QLabel("我的游戏")
+        self.game_library_label.setObjectName("SectionTitle")
+        library_layout.addWidget(self.game_library_label)
+        self.game_library = QListWidget()
+        self.game_library.setItemDelegate(GameLibraryDelegate(self.game_library))
+        self.game_library.setStyleSheet("""
+            QListWidget { background: #eef4fa; border: 1px solid #c5d6e6; border-radius: 10px; padding: 8px; }
+            QListWidget::item { background: transparent; color: #233e58; border: none; border-radius: 9px; }
+            QListWidget::item:hover, QListWidget::item:selected { background: #dceaf6; }
+        """)
+        self.game_library.setViewMode(QListWidget.IconMode)
+        self.game_library.setMovement(QListWidget.Static)
+        self.game_library.setResizeMode(QListWidget.Adjust)
+        self.game_library.setGridSize(QSize(148, 116))
+        self.game_library.setIconSize(QSize(52, 52))
+        self.game_library.setWordWrap(True)
+        self.game_library.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.game_library.itemClicked.connect(self._on_game_library_clicked)
+        self.game_library.itemActivated.connect(self._on_game_library_clicked)
+        library_layout.addWidget(self.game_library, 1)
+        self.game_pages.addWidget(library)
+
+        self.game_detail = QScrollArea()
+        self.game_detail.setFrameShape(QFrame.NoFrame)
+        self.game_detail.setWidgetResizable(True)
+        detail = QWidget()
+        self.game_detail.setWidget(detail)
+        self.game_pages.addWidget(self.game_detail)
+        layout = QVBoxLayout(detail)
+        layout.setAlignment(Qt.AlignTop)
+        self.overview_layout = layout
+        heading = QHBoxLayout()
+        back = QPushButton("返回游戏库")
+        back.clicked.connect(self._show_game_library)
+        heading.addWidget(back)
+        self.detail_title = QLabel()
+        self.detail_title.setObjectName("SectionTitle")
+        self.detail_title.setWordWrap(True)
+        heading.addWidget(self.detail_title, 1)
+        manage = QPushButton("管理配置")
+        menu = QMenu(manage)
+        menu.addAction("重命名", self.rename_current_game)
+        menu.addAction("删除游戏配置", self.delete_current_game)
+        manage.setMenu(menu)
+        heading.addWidget(manage)
+        layout.addLayout(heading)
+        self.rollback_notice = QWidget()
+        rollback_row = QHBoxLayout(self.rollback_notice)
+        rollback_row.setContentsMargins(0, 0, 0, 0)
+        notice = QLabel("可恢复上次下载前的本地存档，不影响云端。")
+        notice.setWordWrap(True)
+        rollback_row.addWidget(notice, 1)
+        self.rollback_backup_button = QPushButton("撤销上次下载")
+        self.rollback_backup_button.clicked.connect(self.rollback_backup_result)
+        rollback_row.addWidget(self.rollback_backup_button)
+        layout.addWidget(self.rollback_notice)
+        self.rollback_notice.hide()
 
         self.suggestion_label = None
 
-        action_row = QHBoxLayout()
-        action_row.setSpacing(12)
-        self.refresh_all_button = QPushButton("刷新本地和云端信息")
-        self.refresh_all_button.clicked.connect(self.refresh_all_info)
-        self.upload_button = QPushButton("上传本地存档")
-        self.upload_button.clicked.connect(self.start_upload)
-        self.download_button = QPushButton("下载云端存档")
-        self.download_button.clicked.connect(self.start_download)
-        action_row.addWidget(self.refresh_all_button)
-        action_row.addWidget(self.upload_button)
-        action_row.addWidget(self.download_button)
-        layout.addLayout(action_row)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self._build_info_panel("本地存档信息", "local"))
-        splitter.addWidget(self._build_info_panel("云端存档信息", "remote"))
-        splitter.setSizes([520, 520])
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter, 0)
-
-    def _build_info_panel(self, title: str, side: str) -> QWidget:
-        box = self._section_group(title)
-        inner = QVBoxLayout(box)
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setObjectName("InfoText")
-        info_height = 92 if self.ultra_compact_dpi_layout else (104 if self.compact_dpi_layout else 116)
-        text.setFixedHeight(info_height)
-        text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        if side == "local":
-            self.local_text = text
-            self.rollback_backup_button = QPushButton("回滚存档")
-            self.rollback_backup_button.clicked.connect(self.rollback_backup_result)
-            inner.addWidget(self.rollback_backup_button)
-        else:
-            self.remote_text = text
-        inner.addWidget(text, 0)
-        return box
 
     def _fit_window_to_content(self) -> None:
         QApplication.processEvents()
@@ -765,7 +962,7 @@ class GamesCloudSaveApp(QMainWindow):
         page_height = max(page_heights) if page_heights else 0
         tab_height = self.notebook.tabBar().sizeHint().height()
         pane_padding = 8 if self.ultra_compact_dpi_layout else 12
-        self.notebook.setFixedHeight(page_height + tab_height + pane_padding)
+        self.notebook.setMinimumHeight(min(270, page_height + tab_height + pane_padding))
 
         QApplication.processEvents()
         screen = QApplication.primaryScreen()
@@ -814,6 +1011,7 @@ class GamesCloudSaveApp(QMainWindow):
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("GitHub", "github")
         self.provider_combo.addItem("Gitee", "gitee")
+        self.provider_combo.addItem("OneDrive", "onedrive")
         provider_index = self.provider_combo.findData(provider_type)
         self.provider_combo.setCurrentIndex(provider_index if provider_index >= 0 else 0)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
@@ -849,62 +1047,68 @@ class GamesCloudSaveApp(QMainWindow):
         self.game_selector.setToolTip("点击此处切换当前游戏")
         self.game_selector.setCursor(Qt.PointingHandCursor)
         self.game_selector.currentIndexChanged.connect(self._on_game_selection_changed)
-        self.add_game_button = QPushButton("新增游戏配置")
-        self.add_game_button.clicked.connect(self.add_game)
-        self.rename_game_button = QPushButton("重命名")
-        self.rename_game_button.clicked.connect(self.rename_current_game)
-        self.delete_game_button = QPushButton("删除游戏配置")
-        self.delete_game_button.clicked.connect(self.delete_current_game)
         self.create_launcher_shortcut_button = QPushButton("创建此游戏云存档启动器至桌面")
         self.create_launcher_shortcut_button.clicked.connect(self.create_current_game_launcher_shortcut)
+        self.manual_hotkey_edit = QLineEdit(DEFAULT_MANUAL_HOTKEY)
+        self.manual_hotkey_edit.setPlaceholderText("例如 F10")
+        self.manual_hotkey_edit.editingFinished.connect(self.auto_save_settings)
+        self.quick_upload_check = QCheckBox("快速存档后自动上传")
+        self.quick_upload_check.setChecked(bool(self._current_game().get("quick_upload", True)))
+        self.quick_upload_check.clicked.connect(self.auto_save_settings)
+        self.quick_remark_check = QCheckBox("快速存档时填写备注")
+        self.quick_remark_check.setChecked(bool(self._current_game().get("quick_remark", False)))
+        self.quick_remark_check.clicked.connect(self.auto_save_settings)
 
         self._add_labeled_entry(grid, 1, "云端方式", self.provider_combo)
-        self._add_labeled_entry(grid, 2, "访问令牌", self.token_edit)
-        self._add_labeled_entry(grid, 3, "仓库名", self.repo_edit, hint="格式：用户名/仓库名")
-        config_button_row = QHBoxLayout()
-        config_button_row.addStretch(1)
-        config_button_row.addWidget(self.view_config_button)
-        config_holder = QWidget()
-        config_holder.setLayout(config_button_row)
-        grid.addWidget(config_holder, 4, 0, 1, 3)
-        self._refresh_open_save_folder_button_state()
-        self._refresh_provider_ui()
+        self.token_label = self._add_labeled_entry(grid, 2, "访问令牌", self.token_edit)
+        self.repo_label = self._add_labeled_entry(grid, 3, "仓库名", self.repo_edit, hint="格式：用户名/仓库名")
+        self.token_holder = grid.itemAtPosition(2, 2).widget()
+        self.repo_holder = grid.itemAtPosition(3, 2).widget()
+        self.onedrive_status_label = QLabel("")
+        self.onedrive_status_label.setWordWrap(True)
+        self.onedrive_status_label.setObjectName("SecondaryLabel")
+        onedrive_row = QHBoxLayout()
+        self.onedrive_refresh_button = QPushButton("重新检测")
+        onedrive_row.addWidget(self.onedrive_refresh_button)
+        onedrive_row.addStretch(1)
+        onedrive_holder = self.onedrive_holder = QWidget()
+        onedrive_holder.setLayout(onedrive_row)
+        grid.addWidget(self.onedrive_status_label, 4, 0, 1, 3)
+        grid.addWidget(onedrive_holder, 5, 0, 1, 3)
+        self.onedrive_refresh_button.clicked.connect(self._refresh_onedrive_status)
+        transfer_row = QHBoxLayout()
+        self.import_config_button = QPushButton("导入配置")
+        self.export_config_button = QPushButton("导出配置")
+        self.import_config_button.clicked.connect(self.import_portable_config)
+        self.export_config_button.clicked.connect(self.export_portable_config)
+        transfer_row.addWidget(self.import_config_button)
+        transfer_row.addWidget(self.export_config_button)
+        transfer_row.addStretch()
+        grid.addLayout(transfer_row, 6, 0, 1, 3)
 
-        game_outer = QVBoxLayout(self.game_settings_tab)
-        game_outer.setContentsMargins(page_margin, page_margin, page_margin, page_margin)
-        game_outer.setSpacing(page_spacing)
-        game_outer.setAlignment(Qt.AlignTop)
-
-        game_card = self._card()
-        game_outer.addWidget(game_card, 0, Qt.AlignTop)
-        game_grid = QGridLayout(game_card)
-        game_grid.setContentsMargins(margin, margin, margin, margin)
-        game_grid.setHorizontalSpacing(spacing)
-        game_grid.setVerticalSpacing(spacing)
-        game_grid.setColumnStretch(0, 0)
-        game_grid.setColumnStretch(1, 1)
-        game_grid.setColumnStretch(2, 1)
-        game_grid.setColumnMinimumWidth(0, self.fontMetrics().horizontalAdvance("模拟器/游戏路径") + 18)
-
-        game_row_widget = QWidget()
-        game_row = QHBoxLayout(game_row_widget)
-        game_row.setContentsMargins(0, 0, 0, 0)
-        game_row.setSpacing(10)
-        game_row.addWidget(self.game_selector, 1)
-        game_row.addWidget(self.add_game_button)
-        game_row.addWidget(self.rename_game_button)
-        game_row.addWidget(self.delete_game_button)
-        game_grid.addWidget(QLabel("当前游戏"), 1, 0)
-        game_grid.addWidget(game_row_widget, 1, 1, 1, 2)
-
+        self.game_sections = []
+        save_card = self._card()
+        settings_content = QWidget()
+        settings_layout = QVBoxLayout(settings_content)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.addWidget(save_card)
+        save_grid = QGridLayout(save_card)
+        save_grid.setColumnStretch(1, 1)
+        self.cloud_directory_edit = QLineEdit()
+        self.cloud_directory_edit.setText(self._cloud_directory())
+        self.cloud_directory_edit.editingFinished.connect(self._save_cloud_directory)
+        self._add_labeled_entry(save_grid, 1, "云端存档目录", self.cloud_directory_edit)
         self._add_labeled_entry(
-            game_grid,
-            2,
-            "存档所在目录",
-            self.game_root_edit,
+            save_grid, 0, "存档所在目录", self.game_root_edit,
             browse_callback=self.pick_directory,
             extra_buttons=[self.open_save_folder_button, self.detect_save_folder_button],
         )
+
+        game_card = self._card()
+        game_grid = QGridLayout(game_card)
+        game_grid.setSpacing(spacing)
+        game_grid.setColumnStretch(1, 1)
+        game_grid.setColumnStretch(2, 1)
         self._add_labeled_entry(game_grid, 3, "模拟器/游戏路径", self.emulator_path_edit, browse_callback=self.pick_emulator)
         self._add_labeled_entry(
             game_grid,
@@ -919,8 +1123,126 @@ class GamesCloudSaveApp(QMainWindow):
         launcher_holder = QWidget()
         launcher_holder.setLayout(launcher_row)
         game_grid.addWidget(launcher_holder, 5, 0, 1, 3)
+        self._add_labeled_entry(
+            game_grid,
+            6,
+            "手动存档快捷键",
+            self.manual_hotkey_edit,
+            hint="启动器运行并监控目标窗口时生效",
+        )
 
-        game_outer.addSpacing(4 if self.ultra_compact_dpi_layout else 8)
+        game_grid.addWidget(self.quick_upload_check, 7, 0, 1, 3)
+        game_grid.addWidget(self.quick_remark_check, 8, 0, 1, 3)
+        settings_layout.addWidget(game_card)
+        manual_card = self._card()
+        manual_outer = QVBoxLayout(manual_card)
+        manual_outer.setContentsMargins(margin, margin, margin, margin)
+        manual_outer.setSpacing(6)
+        manual_tip = QLabel()
+        self.manual_save_tip = manual_tip
+        self._refresh_manual_save_tip()
+        manual_tip.setObjectName("SecondaryLabel")
+        manual_tip.setWordWrap(True)
+        manual_outer.addWidget(manual_tip)
+        self.manual_snapshot_list = QListWidget()
+        self.manual_snapshot_list.setStyleSheet(
+            "QListWidget::item:selected { background: #c1dcf4; color: #173650; }"
+        )
+        self.manual_snapshot_list.setIconSize(QSize(72, 48))
+        self.manual_snapshot_list.setWordWrap(True)
+        self.manual_snapshot_list.viewport().installEventFilter(self)
+        self.manual_snapshot_list.setMinimumHeight(84)
+        self.manual_snapshot_list.setMaximumHeight(180)
+        save_list_row = QHBoxLayout()
+        save_list_row.addWidget(self.manual_snapshot_list, 1)
+        local_actions = QVBoxLayout()
+        self.upload_button = QPushButton("上传本地存档")
+        self.upload_button.clicked.connect(self.start_upload)
+        local_actions.addWidget(self.upload_button)
+        local_actions.addStretch(1)
+        save_list_row.addLayout(local_actions)
+        manual_outer.addLayout(save_list_row)
+        manual_buttons = QHBoxLayout()
+        self.create_manual_snapshot_button = QPushButton("创建手动存档")
+        self.restore_manual_snapshot_button = QPushButton("应用此存档")
+        self.delete_manual_snapshot_button = QPushButton("删除")
+        self.refresh_manual_snapshot_button = QPushButton("刷新存档")
+        for button in (
+            self.create_manual_snapshot_button,
+            self.restore_manual_snapshot_button,
+            self.delete_manual_snapshot_button,
+        ):
+            manual_buttons.addWidget(button)
+        manual_buttons.addStretch(1)
+        manual_outer.addLayout(manual_buttons)
+        self.create_manual_snapshot_button.clicked.connect(self.create_manual_snapshot_from_ui)
+        self.restore_manual_snapshot_button.clicked.connect(self.restore_selected_manual_snapshot)
+        self.delete_manual_snapshot_button.clicked.connect(self.delete_selected_manual_snapshot)
+        self.refresh_manual_snapshot_button.clicked.connect(self.refresh_all_info)
+        self.manual_snapshot_list.itemSelectionChanged.connect(self._refresh_action_states)
+        management_title = QLabel("存档管理")
+        management_title.setObjectName("SectionTitle")
+        management_heading = QHBoxLayout()
+        management_heading.addWidget(management_title)
+        self.save_list_status = QLabel()
+        self.save_list_status.setObjectName("SecondaryLabel")
+        self.save_list_status.setWordWrap(True)
+        management_heading.addWidget(self.save_list_status, 1)
+        self.all_cloud_check = QCheckBox("查看全部云端平台")
+        self.all_cloud_check.setChecked(bool(self._current_game().get("all_cloud_platforms", False)))
+        self.all_cloud_check.clicked.connect(self.refresh_all_info)
+        management_heading.addWidget(self.all_cloud_check)
+        management_heading.addWidget(self.refresh_manual_snapshot_button)
+        self._reset_save_list()
+        self.overview_layout.addLayout(management_heading)
+        self.overview_layout.addWidget(manual_card)
+        self.manual_window_timer = QTimer(self)
+        self.manual_window_timer.timeout.connect(self._refresh_manual_creation_state)
+        self.manual_window_timer.start(750)
+        self._add_game_section("存档设置", settings_content)
+
+    def _add_game_section(self, title: str, content: QWidget) -> None:
+        toggle = QToolButton()
+        toggle.setText(title)
+        toggle.setCheckable(True)
+        toggle.setArrowType(Qt.RightArrow)
+        toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        toggle.setMinimumHeight(30)
+        toggle.setStyleSheet(
+            "QToolButton { text-align: left; padding: 4px 10px; background: #f4f8fc;"
+            "border: 1px solid #c5d6e6; border-radius: 7px; }"
+            "QToolButton:hover, QToolButton:checked { background: #dceaf6; }"
+        )
+        toggle.toggled.connect(content.setVisible)
+        toggle.toggled.connect(lambda checked: toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow))
+        self.overview_layout.addWidget(toggle)
+        self.overview_layout.addWidget(content)
+        content.hide()
+        self.game_sections.append(toggle)
+
+    def _show_game_library(self) -> None:
+        self.game_pages.setCurrentIndex(0)
+
+    def _show_game_detail(self) -> None:
+        if self.game_pages.currentIndex() != 1:
+            for section in self.game_sections:
+                section.setChecked(False)
+        self.detail_title.setText(self._current_game()["name"])
+        self.game_pages.setCurrentIndex(1)
+        self.overview_layout.activate()
+        screen = self.screen()
+        if screen is not None and not self.isMaximized():
+            needed = self.overview_layout.sizeHint().height() - self.game_detail.viewport().height()
+            available = screen.availableGeometry()
+            frame_height = self.frameGeometry().height() - self.height()
+            height_limit = max(self.height(), available.bottom() - self.frameGeometry().top() - frame_height + 1)
+            if needed > 0:
+                self.resize(self.width(), min(self.height() + needed + 4, height_limit))
+        self.game_detail.verticalScrollBar().setValue(0)
+        self._refresh_manual_creation_state()
+        if not self.is_busy:
+            self.refresh_manual_snapshots()
 
     def _add_labeled_entry(
         self,
@@ -932,8 +1254,9 @@ class GamesCloudSaveApp(QMainWindow):
         browse_callback=None,
         extra_button: QPushButton | None = None,
         extra_buttons: list[QPushButton] | None = None,
-    ) -> None:
-        layout.addWidget(QLabel(label), row, 0)
+    ) -> QLabel:
+        label_widget = QLabel(label)
+        layout.addWidget(label_widget, row, 0)
         layout.addWidget(widget, row, 1)
 
         stack_buttons = self.compact_dpi_layout
@@ -962,6 +1285,7 @@ class GamesCloudSaveApp(QMainWindow):
         holder = QWidget()
         holder.setLayout(right)
         layout.addWidget(holder, row, 2)
+        return label_widget
 
     def _build_launcher_tab(self) -> None:
         layout = QVBoxLayout(self.launcher_tab)
@@ -1335,9 +1659,23 @@ class GamesCloudSaveApp(QMainWindow):
 
     def _refresh_provider_ui(self) -> None:
         provider_name = self._provider_name()
+        is_onedrive = self._provider_type() == "onedrive"
         self.token_edit.setPlaceholderText(f"填写 {provider_name} Token")
         self.repo_edit.setPlaceholderText("用户名/仓库名")
         self.provider_combo.setToolTip(f"当前云端方式：{provider_name}")
+        self.token_label.setVisible(not is_onedrive)
+        self.token_edit.setVisible(not is_onedrive)
+        self.repo_label.setVisible(not is_onedrive)
+        self.repo_edit.setVisible(not is_onedrive)
+        self.token_holder.setVisible(not is_onedrive)
+        self.repo_holder.setVisible(not is_onedrive)
+        for widget in (
+            self.onedrive_status_label,
+            self.onedrive_holder,
+        ):
+            widget.setVisible(is_onedrive)
+        if is_onedrive:
+            self._refresh_onedrive_status()
 
     def _on_provider_changed(self, _index: int) -> None:
         if self._provider_change_guard:
@@ -1350,7 +1688,7 @@ class GamesCloudSaveApp(QMainWindow):
 
         new_provider_name = provider_display_name(new_provider_type)
         message = (
-            "切换云端方式后，所有游戏后续都会统一使用新的平台、访问令牌和仓库名进行上传、下载和读取云端信息。\n\n"
+            "切换后，所有游戏默认使用新平台同步。勾选「查看全部云端平台」的游戏仍会列出其他已配置平台的存档。\n\n"
             "这不会删除你原来平台上的存档，也不会自动帮你把原平台的存档迁移到新平台。\n\n"
             "如果新平台的仓库里还没有对应游戏的存档，下载时会显示未上传，上传后会从新平台开始保存。\n\n"
             f"确定要切换到 {new_provider_name} 吗？"
@@ -1371,9 +1709,26 @@ class GamesCloudSaveApp(QMainWindow):
                 self._provider_change_guard = False
             return
 
+        profiles = self.config_data["cloud_profiles"]
+        self._remember_cloud_profile(old_provider_type)
+        profile = profiles.get(new_provider_type, {})
+        self.token_edit.setText(profile.get("token", ""))
+        self.repo_edit.setText(profile.get("repo", ""))
         self._confirmed_provider_type = new_provider_type
+        self._reset_save_list()
         self._refresh_provider_ui()
         self.auto_save_settings()
+
+    def _refresh_onedrive_status(self) -> None:
+        try:
+            directory = onedrive_client.sync_directory()
+        except RuntimeError as exc:
+            self.onedrive_status_label.setText(str(exc))
+        else:
+            self.onedrive_status_label.setText(
+                f"OneDrive 同步目录：{directory}\n"
+                "请在 Windows 的 OneDrive 客户端查看容量和同步状态。换设备前请确认同步完成。"
+            )
 
     def _ensure_game_remote_zip_path(self, game: dict) -> str:
         remote_zip_path = str(game.get("remote_zip_path", "")).strip()
@@ -1387,6 +1742,11 @@ class GamesCloudSaveApp(QMainWindow):
         token = str(saved.get("token", ""))
         repo = normalized_repo_name(saved)
         branch = "main"
+        profiles = dict(saved.get("cloud_profiles") or {})
+        if provider_type == "onedrive" and token and repo:
+            profiles.setdefault("legacy_unassigned", {"token": token, "repo": repo})
+            token, repo = "", ""
+        profiles.setdefault(provider_type, {"token": token, "repo": repo} if provider_type != "onedrive" else {})
 
         games_raw = saved.get("games")
         games: list[dict] = []
@@ -1413,6 +1773,10 @@ class GamesCloudSaveApp(QMainWindow):
                         "remote_zip_path": remote_zip_path,
                         "emulator_path": str(item.get("emulator_path", "")),
                         "target_window": self._normalize_target_window(item.get("target_window")),
+                        "manual_hotkey": str(item.get("manual_hotkey", DEFAULT_MANUAL_HOTKEY)) or DEFAULT_MANUAL_HOTKEY,
+                        "quick_upload": bool(item.get("quick_upload", True)),
+                        "all_cloud_platforms": bool(item.get("all_cloud_platforms", False)),
+                        "quick_remark": bool(item.get("quick_remark", False)),
                         "pending_restore": pending_restore,
                         "last_uploaded_at": last_uploaded_at,
                         "last_downloaded_zip_sha256": last_downloaded_zip_sha256,
@@ -1435,6 +1799,7 @@ class GamesCloudSaveApp(QMainWindow):
                     "remote_zip_path": legacy_remote,
                     "emulator_path": "",
                     "target_window": None,
+                    "manual_hotkey": DEFAULT_MANUAL_HOTKEY,
                     "pending_restore": legacy_pending,
                     "last_uploaded_at": "",
                     "last_downloaded_zip_sha256": "",
@@ -1447,6 +1812,7 @@ class GamesCloudSaveApp(QMainWindow):
 
         return {
             "provider_type": provider_type,
+            "cloud_profiles": profiles,
             "token": token,
             "repo": repo,
             "branch": branch,
@@ -1472,6 +1838,38 @@ class GamesCloudSaveApp(QMainWindow):
                 current_index = index
         self.game_selector.setCurrentIndex(current_index)
         self.game_selector.blockSignals(False)
+        self._refresh_game_library()
+
+    def _on_game_library_clicked(self, item: QListWidgetItem) -> None:
+        if self.is_busy or self.game_pages.currentIndex() != 0:
+            return
+        game_id = str(item.data(Qt.UserRole) or "")
+        if not game_id:
+            self.add_game()
+            return
+        index = self.game_selector.findData(game_id)
+        if index >= 0:
+            self.game_selector.setCurrentIndex(index)
+            self._show_game_detail()
+
+    def _refresh_game_library(self) -> None:
+        if not hasattr(self, "game_library"):
+            return
+        self.game_library.clear()
+        add_item = QListWidgetItem("＋ 新增游戏")
+        add_item.setSizeHint(QSize(134, 102))
+        add_item.setTextAlignment(Qt.AlignCenter)
+        self.game_library.addItem(add_item)
+        default_icon = QIcon(str(self.resource_dir / "assets" / "game_cloud_save.ico"))
+        icon_provider = QFileIconProvider()
+        for game in self.games:
+            game_path = Path(str(game.get("emulator_path", "")).strip())
+            icon = icon_provider.icon(QFileInfo(str(game_path))) if game_path.is_file() else default_icon
+            item = QListWidgetItem(icon, str(game.get("name", "未命名游戏")))
+            item.setSizeHint(QSize(134, 102))
+            item.setData(Qt.UserRole, str(game.get("id", "")))
+            item.setTextAlignment(Qt.AlignHCenter)
+            self.game_library.addItem(item)
 
     def _update_current_game_from_ui(self) -> None:
         game = self._current_game()
@@ -1480,6 +1878,10 @@ class GamesCloudSaveApp(QMainWindow):
         game["emulator_path"] = self._emulator_path()
         game["game_root_path"] = self._game_root()
         game["save_path"] = self._save_path()
+        game["manual_hotkey"] = self.manual_hotkey_edit.text().strip() or DEFAULT_MANUAL_HOTKEY
+        game["quick_upload"] = self.quick_upload_check.isChecked()
+        game["all_cloud_platforms"] = self.all_cloud_check.isChecked()
+        game["quick_remark"] = self.quick_remark_check.isChecked()
         self._ensure_game_remote_zip_path(game)
         game["pending_restore"] = self.pending_restore_state
         if previous_save_path != game["save_path"] or previous_remote_zip_path != game["remote_zip_path"]:
@@ -1487,9 +1889,18 @@ class GamesCloudSaveApp(QMainWindow):
 
     def _load_current_game_into_ui(self) -> None:
         game = self._current_game()
+        self.cloud_directory_edit.setText(self._cloud_directory())
+        self.detail_title.setText(game["name"])
+        self.manual_snapshots = []
+        self._reset_save_list()
         self.emulator_path_edit.setText(str(game.get("emulator_path", "")))
         self.game_root_edit.setText(str(game.get("game_root_path", "")))
         self.save_path_label.setText(str(game.get("save_path", "")))
+        self.manual_hotkey_edit.setText(str(game.get("manual_hotkey", DEFAULT_MANUAL_HOTKEY)) or DEFAULT_MANUAL_HOTKEY)
+        self._refresh_manual_save_tip()
+        self.quick_upload_check.setChecked(bool(game.get("quick_upload", True)))
+        self.all_cloud_check.setChecked(bool(game.get("all_cloud_platforms", False)))
+        self.quick_remark_check.setChecked(bool(game.get("quick_remark", False)))
         self._refresh_open_save_folder_button_state()
         self._ensure_game_remote_zip_path(game)
         self._refresh_target_window_label()
@@ -1499,14 +1910,23 @@ class GamesCloudSaveApp(QMainWindow):
     def _refresh_current_game_overview(self) -> None:
         self.local_info_cache = None
         self.remote_info_cache = None
-        self._set_text(self.local_text, "")
-        self._set_text(self.remote_text, "")
         self._refresh_suggestion()
         self.refresh_local_info()
         if self._validate_remote_inputs(show_message=False):
             self.refresh_remote_info()
 
+    def _remember_cloud_profile(self, provider: str) -> None:
+        if provider == "onedrive":
+            try:
+                onedrive_client.sync_directory()
+            except RuntimeError:
+                return
+            self.config_data["cloud_profiles"][provider] = {}
+        else:
+            self.config_data["cloud_profiles"][provider] = {"token": self._token(), "repo": self._repo()}
+
     def _sync_global_config_from_ui(self) -> None:
+        self._remember_cloud_profile(self._provider_type())
         self.config_data["provider_type"] = self._provider_type()
         self.config_data["token"] = self._token()
         self.config_data["repo"] = self._repo()
@@ -1543,6 +1963,7 @@ class GamesCloudSaveApp(QMainWindow):
                 "remote_zip_path": remote_zip_path_from_game_name(name),
                 "emulator_path": "",
                 "target_window": None,
+                "manual_hotkey": DEFAULT_MANUAL_HOTKEY,
                 "pending_restore": None,
                 "last_uploaded_at": "",
                 "last_downloaded_zip_sha256": "",
@@ -1554,17 +1975,24 @@ class GamesCloudSaveApp(QMainWindow):
         self._save_config()
         self._refresh_current_game_overview()
 
+        self._show_game_detail()
+
     def rename_current_game(self) -> None:
+        if self.is_busy:
+            return
         game = self._current_game()
         name, ok = QInputDialog.getText(self, "重命名游戏", "输入新的游戏名称：", text=game["name"])
         name = (name or "").strip()
         if not ok or not name:
             return
         game["name"] = name
+        self.detail_title.setText(name)
         self._populate_game_selector(self.games, self.current_game_id)
         self._save_config()
 
     def delete_current_game(self) -> None:
+        if self.is_busy:
+            return
         if len(self.games) <= 1:
             self._show_warning("无法删除", "至少需要保留一个游戏配置。")
             return
@@ -1573,6 +2001,7 @@ class GamesCloudSaveApp(QMainWindow):
         if result != QMessageBox.Yes:
             return
         self.games = [item for item in self.games if item["id"] != self.current_game_id]
+        self._show_game_library()
         self.current_game_id = self.games[0]["id"]
         self.config_data["games"] = self.games
         self._populate_game_selector(self.games, self.current_game_id)
@@ -1587,7 +2016,97 @@ class GamesCloudSaveApp(QMainWindow):
         self.append_log("设置已保存。")
         self._show_info("已保存", f"设置已保存到：\n{self.config_path}")
 
+    def _cloud_directory(self) -> str:
+        return self._ensure_game_remote_zip_path(self._current_game()).rpartition("/")[0]
+
+    def _save_cloud_directory(self) -> None:
+        if self.is_busy:
+            self.cloud_directory_edit.setText(self._cloud_directory())
+            return
+        game = self._current_game()
+        previous = self._ensure_game_remote_zip_path(game)
+        value = self.cloud_directory_edit.text().strip()
+        if value == self._cloud_directory():
+            return
+        try:
+            directory = valid_cloud_path(value)
+        except ValueError as exc:
+            self.cloud_directory_edit.setText(self._cloud_directory())
+            self._show_warning("云端目录无效", str(exc))
+            return
+        new_path = f"{directory}/{previous.rsplit('/', 1)[-1]}"
+        if any(other is not game and other["remote_zip_path"].casefold() == new_path.casefold() for other in self.games):
+            self.cloud_directory_edit.setText(self._cloud_directory())
+            self._show_warning("云端目录已使用", "已有游戏使用这个云端存档路径。")
+            return
+        game["remote_zip_path"] = new_path
+        game["last_downloaded_zip_sha256"] = ""
+        self.cloud_directory_edit.setText(directory)
+        self._reset_save_list()
+        self.remote_info_cache = None
+        self.auto_save_settings()
+
+    def export_portable_config(self) -> None:
+        if self.is_busy:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "导出配置", "GamesCloudSave-portable.json", "JSON (*.json)")
+        if not path:
+            return
+        if Path(path).resolve() == self.config_path.resolve():
+            self._show_warning("不能覆盖运行配置", "请选择另一个导出位置。")
+            return
+        self._update_current_game_from_ui()
+        self._sync_global_config_from_ui()
+        try:
+            Path(path).write_text(json.dumps(portable_payload(self.config_data), ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            self._show_error("导出失败", str(exc))
+            return
+        self._show_info("导出完成", "配置已导出。")
+
+    def import_portable_config(self) -> None:
+        if self.is_busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "导入配置", "", "JSON (*.json)")
+        if not path:
+            return
+        self._update_current_game_from_ui()
+        self._sync_global_config_from_ui()
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            added, profiles, provider = prepare_import(payload, self.config_data)
+        except (OSError, ValueError) as exc:
+            self._show_error("导入失败", str(exc))
+            return
+        if QMessageBox.question(
+            self, "确认导入",
+            f"将新增 {len(added)} 个游戏，保留已有游戏和平台凭据。"
+            f"默认同步方式将设为 {provider_display_name(provider)}。不会自动同步存档。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self.games.extend(added)
+        self.config_data["cloud_profiles"] = profiles
+        self._provider_change_guard = True
+        try:
+            self.provider_combo.setCurrentIndex(self.provider_combo.findData(provider))
+            self._confirmed_provider_type = provider
+            profile = profiles.get(provider, {})
+            self.token_edit.setText(profile.get("token", ""))
+            self.repo_edit.setText(profile.get("repo", ""))
+        finally:
+            self._provider_change_guard = False
+        self._refresh_provider_ui()
+        self._populate_game_selector(self.games, self.current_game_id)
+        self._reset_save_list()
+        self.remote_info_cache = None
+        if self._save_config():
+            self._show_info("导入完成", "请在这台设备上设置游戏的本地存档目录。")
+        else:
+            self._show_error("导入保存失败", "无法保存导入的配置。")
+
     def auto_save_settings(self) -> None:
+        self._refresh_manual_save_tip()
         if self._save_config():
             self.status_label.setText("设置已自动保存。")
 
@@ -1617,10 +2136,16 @@ class GamesCloudSaveApp(QMainWindow):
             self._show_error("创建失败", "配置文件中找不到当前游戏，请保存后重试。")
             return
         missing: list[str] = []
-        if not self._token():
-            missing.append(f"{self._provider_name()} Token")
-        if not self._repo() or "/" not in self._repo():
-            missing.append("仓库名")
+        if self._provider_type() == "onedrive":
+            try:
+                onedrive_client.sync_directory()
+            except RuntimeError:
+                missing.append("Windows OneDrive 同步文件夹")
+        else:
+            if not self._token():
+                missing.append(f"{self._provider_name()} Token")
+            if not self._repo() or "/" not in self._repo():
+                missing.append("仓库名")
         emulator_path = str(game.get("emulator_path", "")).strip()
         if not emulator_path or not Path(emulator_path).is_file():
             missing.append("模拟器/游戏路径")
@@ -1636,7 +2161,11 @@ class GamesCloudSaveApp(QMainWindow):
             return
 
         safe_name = re.sub(r'[<>:"/\\|?*]+', "_", str(game["name"])).strip(" .") or "游戏"
-        desktop = Path.home() / "Desktop"
+        try:
+            desktop = desktop_directory()
+        except OSError as exc:
+            self._show_error("创建失败", f"无法读取 Windows 桌面位置：\n{exc}")
+            return
         if not desktop.is_dir():
             self._show_error("创建失败", f"未找到当前用户桌面目录：\n{desktop}")
             return
@@ -1697,7 +2226,13 @@ class GamesCloudSaveApp(QMainWindow):
             raise RuntimeError(f"创建快捷方式失败：{detail}")
 
     def pick_directory(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "选择存档文件夹", self._save_path() or self._game_root() or str(self.script_dir))
+        try:
+            selected = pick_folder(
+                int(self.winId()), self._save_path() or self._game_root() or str(self.script_dir), "选择存档文件夹"
+            )
+        except OSError as exc:
+            self._show_error("无法打开存档目录选择窗口", str(exc))
+            return
         if not selected:
             return
 
@@ -1766,6 +2301,7 @@ class GamesCloudSaveApp(QMainWindow):
                 selected = shortcut_target
         self.emulator_path_edit.setText(selected)
         self._save_config()
+        self._refresh_game_library()
 
     def start_target_window_capture(self) -> None:
         while True:
@@ -1781,7 +2317,7 @@ class GamesCloudSaveApp(QMainWindow):
                 self._show_warning("没有可选窗口", "当前没有检测到可选择的可见窗口，请先启动游戏或程序后再试。")
                 return
 
-            dialog = TargetWindowSelectionDialog(self, candidates)
+            dialog = TargetWindowSelectionDialog(self, sort_target_windows(candidates, self._emulator_path()))
             result = dialog.exec_()
             if result == 2:
                 continue
@@ -1852,6 +2388,7 @@ class GamesCloudSaveApp(QMainWindow):
                 return True
             items.append(
                 {
+                    "hwnd": int(hwnd),
                     "title": title,
                     "process_name": process_name,
                     "class_name": class_name,
@@ -1885,6 +2422,401 @@ class GamesCloudSaveApp(QMainWindow):
             self._refresh_open_save_folder_button_state()
             return
         os.startfile(str(path))
+
+    def _current_target_hwnd(self) -> int:
+        target = self._normalize_target_window(self._current_game().get("target_window"))
+        if not target:
+            return 0
+        for item in self._list_visible_windows():
+            if (
+                item.get("process_name", "").casefold() == target["process_name"].casefold()
+                and item.get("class_name", "").casefold() == target["class_name"].casefold()
+                and (
+                    not target["title_keyword"]
+                    or target["title_keyword"].casefold() in item.get("title", "").casefold()
+                )
+            ):
+                return int(item.get("hwnd", 0))
+        return 0
+
+    def _capture_current_window(self) -> str:
+        hwnd = self._current_target_hwnd()
+        screen = QApplication.primaryScreen()
+        if not hwnd or screen is None:
+            return ""
+        pixmap = screen.grabWindow(hwnd)
+        if pixmap.isNull():
+            return ""
+        fd, path = tempfile.mkstemp(prefix="games_manual_snapshot_", suffix=".png")
+        os.close(fd)
+        if not pixmap.save(path, "PNG"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return ""
+        return path
+
+    def create_manual_snapshot_from_ui(self) -> None:
+        if self.is_busy or manual_cooldown(self.data_dir, self.current_game_id):
+            return
+        if not self._current_target_hwnd():
+            self._refresh_manual_creation_state()
+            return
+        if self.worker_thread and self.worker_thread.is_alive():
+            self._show_warning("正在运行", "当前已有任务正在执行，请等待完成。")
+            return
+        if not self._save_path() or not Path(self._save_path()).is_dir():
+            self._show_warning("未设置存档目录", "请先设置有效的本地存档目录。")
+            return
+        self._save_config()
+        dialog = ManualSnapshotDialog(self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        if not self._current_target_hwnd():
+            self._show_warning("目标窗口已关闭", "请运行当前游戏后再创建手动存档。")
+            return
+        remark, include_screenshot = dialog.values()
+        screenshot_path = self._capture_current_window() if include_screenshot else ""
+        if include_screenshot and not screenshot_path:
+            result = QMessageBox.question(
+                self,
+                "未能截取窗口",
+                "当前没有找到可截取的目标窗口，是否继续创建不带截图的手动存档？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if result != QMessageBox.Yes:
+                return
+        if not self._current_target_hwnd():
+            if screenshot_path:
+                Path(screenshot_path).unlink(missing_ok=True)
+            self._show_warning("目标窗口已关闭", "请运行当前游戏后再创建手动存档。")
+            return
+        self.manual_screenshot_temp = screenshot_path
+        self.manual_operation = "create"
+        self._show_progress_dialog("手动存档", "准备创建手动存档...")
+        self.set_busy(True)
+        self.worker_thread = threading.Thread(
+            target=self._manual_snapshot_worker,
+            args=(remark, screenshot_path),
+            daemon=True,
+        )
+        self.worker_thread.start()
+
+    def _manual_snapshot_worker(self, remark: str, screenshot_path: str) -> None:
+        try:
+            result = create_manual_snapshot(
+                self.config_data,
+                self.current_game_id,
+                remark,
+                screenshot_path,
+                self._emit_progress,
+                self._emit_log,
+                data_dir=self.data_dir,
+            )
+            self.event_queue.put(("manual_done", result))
+        except Exception as exc:
+            self.event_queue.put(("manual_error", str(exc)))
+        finally:
+            if screenshot_path:
+                try:
+                    os.remove(screenshot_path)
+                except OSError:
+                    pass
+
+    def refresh_manual_snapshots(self) -> None:
+        if self.is_busy or (self.worker_thread and self.worker_thread.is_alive()):
+            return
+        self.manual_operation = "list"
+        self.save_list_status.setText("正在读取云端存档…")
+        self._reset_save_list()
+        self.set_busy(True)
+        self.worker_thread = threading.Thread(target=self._manual_list_worker, daemon=True)
+        self.worker_thread.start()
+
+    def _manual_list_worker(self) -> None:
+        try:
+            errors: list[str] = []
+            snapshots = list_platform_saves(
+                self.config_data, self.current_game_id, self.data_dir,
+                bool(self._current_game().get("all_cloud_platforms")), errors.append,
+            )
+            self.event_queue.put(("manual_list", (snapshots, errors)))
+        except Exception as exc:
+            self.event_queue.put(("manual_error", str(exc)))
+
+    def _render_manual_snapshots(self, snapshots: list[dict]) -> None:
+        self.save_list_context = self._save_list_context()
+        self.manual_snapshots = snapshots
+        self._reset_save_list()
+        default_icon = QIcon(str(self.resource_dir / "assets" / "game_cloud_save.ico"))
+        for snapshot in snapshots:
+            remark = str(snapshot.get("remark", "")).strip()
+            created_at = str(snapshot.get("created_at", "未知"))
+            device_name = str(snapshot.get("device_name", "未知"))
+            text = "\n".join(
+                [
+                    f"自动存档 · {provider_display_name(snapshot['source_provider'])}" if snapshot.get("automatic") else (f"手动存档 · {remark}" if remark else "手动存档"),
+                    f"{created_at}  ·  {device_name}",
+                ]
+            )
+            icon = default_icon
+            screenshot_data = str(snapshot.get("screenshot_data", ""))
+            if screenshot_data:
+                pixmap = self._save_screenshot_pixmap(screenshot_data)
+                if not pixmap.isNull():
+                    icon = QIcon(pixmap.scaled(72, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            item = QListWidgetItem(icon, text)
+            item.setSizeHint(QSize(0, max(56, (1 + len(snapshot.get("cloud_sources", {}))) * self.fontMetrics().lineSpacing() + 8)))
+            item.setData(Qt.UserRole, snapshot)
+            self.manual_snapshot_list.addItem(item)
+            if not snapshot.get("automatic"):
+                self._add_save_copy_badges(item, text, icon, snapshot)
+
+    def _add_save_copy_badges(self, item, text, icon, snapshot) -> None:
+        row = QWidget()
+        row.setObjectName("SaveCopyRow")
+        row.setAttribute(Qt.WA_StyledBackground)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(4, 0, 6, 0)
+        thumbnail = QLabel()
+        thumbnail.setFixedSize(72, 48)
+        thumbnail.setAlignment(Qt.AlignCenter)
+        thumbnail.setPixmap(icon.pixmap(72, 48))
+        layout.addWidget(thumbnail)
+        title = QLabel(text)
+        title.setTextFormat(Qt.PlainText)
+        layout.addWidget(title, 1)
+        local = "yes" if snapshot.get("local_copy") else "no"
+        marks = {"yes": ("&#10003;", "#207243"), "no": ("&#10007;", "#b32828"),
+                 "pending": ("待同步确认", "#64542b"), "unknown": ("未确认", "#586a7a")}
+        status = QLabel()
+        lines = []
+        for label, value in [("本地", local)] + [
+            (provider_display_name(name), state) for name, state in snapshot.get("cloud_sources", {}).items()
+        ]:
+            mark, color = marks.get(value, marks["unknown"])
+            lines.append(f'{label}：<span style="color:{color}">{mark}</span>')
+        status.setText("<br>".join(lines))
+        layout.addWidget(status)
+        row.setAttribute(Qt.WA_TransparentForMouseEvents)
+        item.setData(Qt.AccessibleTextRole, text)
+        item.setText("")
+        item.setIcon(QIcon())
+        self.manual_snapshot_list.setItemWidget(item, row)
+        self._update_save_row_highlights()
+
+    def _update_save_row_highlights(self) -> None:
+        view = self.manual_snapshot_list
+        for index in range(view.count()):
+            item = view.item(index)
+            row = view.itemWidget(item)
+            if row is not None:
+                color = "#c1dcf4" if item.isSelected() else "transparent"
+                row.setStyleSheet(
+                    f"QWidget#SaveCopyRow {{ background: {color}; }}"
+                    "QWidget#SaveCopyRow QLabel { background: transparent; }"
+                )
+
+    def _reset_save_list(self) -> None:
+        self.manual_snapshot_list.clear()
+        item = QListWidgetItem("游戏当前存档")
+        item.setSizeHint(QSize(0, 42))
+        item.setData(Qt.UserRole, {"local": True})
+        self.manual_snapshot_list.addItem(item)
+        self.manual_snapshot_list.setCurrentItem(item)
+
+    def _local_save_selected(self) -> bool:
+        item = self.manual_snapshot_list.currentItem()
+        return bool(item is not None and (item.data(Qt.UserRole) or {}).get("local"))
+
+    def eventFilter(self, watched, event) -> bool:
+        save_list = getattr(self, "manual_snapshot_list", None)
+        if save_list is not None and watched == save_list.viewport():
+            if event.type() in (QEvent.ToolTip, QEvent.MouseButtonRelease):
+                item = save_list.itemAt(event.pos())
+                if item is not None:
+                    option = QStyleOptionViewItem()
+                    option.initFrom(save_list)
+                    option.rect = save_list.visualItemRect(item)
+                    option.decorationSize = save_list.iconSize()
+                    option.features = QStyleOptionViewItem.HasDecoration | QStyleOptionViewItem.HasDisplay
+                    option.decorationPosition = QStyleOptionViewItem.Left
+                    icon_rect = save_list.style().subElementRect(QStyle.SE_ItemViewItemDecoration, option, save_list)
+                    snapshot = item.data(Qt.UserRole)
+                    data = snapshot.get("screenshot_data") if isinstance(snapshot, dict) else None
+                    if save_list.itemWidget(item):
+                        icon_rect = save_list.visualItemRect(item)
+                        icon_rect.setWidth(76)
+                    if data and icon_rect.contains(event.pos()):
+                        if event.type() == QEvent.ToolTip:
+                            pixmap = self._save_screenshot_pixmap(data)
+                            if not pixmap.isNull():
+                                limit = self.screen().availableGeometry().size() * .45
+                                size = pixmap.size().scaled(limit.boundedTo(QSize(480, 320)), Qt.KeepAspectRatio)
+                                QToolTip.showText(
+                                    event.globalPos(),
+                                    f'<img src="data:image/png;base64,{data}" width="{size.width()}" height="{size.height()}">',
+                                    watched, icon_rect,
+                                )
+                            return True
+                        if event.button() == Qt.LeftButton:
+                            QToolTip.hideText()
+                            self._preview_save_screenshot(data)
+                            return True
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _save_screenshot_pixmap(data: str) -> QPixmap:
+        pixmap = QPixmap()
+        try:
+            pixmap.loadFromData(base64.b64decode(data, validate=True))
+        except ValueError:
+            pass
+        return pixmap
+
+    def _preview_save_screenshot(self, data: str) -> None:
+        pixmap = self._save_screenshot_pixmap(data)
+        if pixmap.isNull():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("存档截图")
+        layout = QVBoxLayout(dialog)
+        image = QLabel()
+        area = self.screen().availableGeometry()
+        limit = QSize(int(area.width() * .85), int(area.height() * .80))
+        image.setPixmap(pixmap.scaled(limit, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        layout.addWidget(image)
+        dialog.exec_()
+
+    def _confirm_save_action(self, action: str, snapshot: dict, warning: str) -> bool:
+        kind = "自动存档" if snapshot.get("automatic") else "手动存档"
+        if snapshot.get("source_provider"):
+            kind += f"（{provider_display_name(snapshot['source_provider'])}）"
+        detail = snapshot.get("created_at", "未知")
+        return QMessageBox.question(
+            self, f"确认{action}", f"{action}这份{kind}？\n时间：{detail}\n\n{warning}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
+    def _selected_manual_snapshot(self) -> dict | None:
+        if getattr(self, "save_list_context", None) != self._save_list_context():
+            return None
+        item = self.manual_snapshot_list.currentItem()
+        value = item.data(Qt.UserRole) if item else None
+        return value if isinstance(value, dict) and not value.get("local") else None
+
+    def _save_list_context(self) -> tuple:
+        profiles = cloud_list_configs(self.config_data, self.all_cloud_check.isChecked())
+        return (
+            self.current_game_id, self._provider_type(), self._repo(), self._remote_zip_path(),
+            tuple((name, settings.get("repo"), settings.get("token")) for name, settings in profiles.items()),
+        )
+
+    def _save_cloud_source(self, snapshot: dict, *, deleting: bool = False) -> str | None:
+        if snapshot.get("source_provider"):
+            return snapshot["source_provider"]
+        names = [name for name, state in snapshot.get("cloud_sources", {}).items() if state in ("yes", "pending")]
+        if len(names) <= 1:
+            return next(iter(names), None)
+        labels = [provider_display_name(name) for name in names]
+        label, ok = QInputDialog.getItem(self, "选择云端来源", "删除哪个平台的副本？" if deleting else "从哪个平台应用？", labels, 0, False)
+        return names[labels.index(label)] if ok else None
+
+    def delete_selected_manual_snapshot(self) -> None:
+        if self.is_busy:
+            return
+        snapshot = self._selected_manual_snapshot()
+        if not snapshot:
+            self._show_warning("未选择存档", "请先选择要删除的存档。")
+            return
+        local = bool(snapshot.get("local_copy"))
+        cloud = bool(snapshot.get("automatic") or any(state in ("yes", "pending") for state in snapshot.get("cloud_sources", {}).values()))
+        if local:
+            box = QMessageBox(QMessageBox.Warning, "删除手动存档", "不会删除当前游戏正在使用的存档。", parent=self)
+            local_only = box.addButton("仅删除本地副本", QMessageBox.DestructiveRole)
+            both = box.addButton("删除本地及指定云端副本", QMessageBox.DestructiveRole) if cloud else None
+            box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+            box.exec_()
+            if box.clickedButton() == local_only:
+                cloud = False
+            elif both is None or box.clickedButton() != both:
+                return
+        elif not self._confirm_save_action("删除", snapshot, "这不会删除当前本地游戏存档。"):
+            return
+        source = self._save_cloud_source(snapshot, deleting=True) if cloud else None
+        if cloud and not source:
+            return
+        if cloud and not snapshot.get("automatic") and not self._confirm_save_action(
+            "删除", dict(snapshot, source_provider=source),
+            "将删除该平台的副本" + ("及本地手动副本。" if local else "。"),
+        ):
+            return
+        settings = cloud_list_configs(self.config_data, True).get(source) if source else self.config_data
+        if settings is None:
+            return
+        self.manual_operation = "delete"
+        self._show_progress_dialog("删除存档", "正在云端请求删除…请等待。" if cloud else "正在删除本地副本…")
+        self.progress_dialog_bar.setRange(0, 0)
+        self.progress_dialog_percent_label.hide()
+        self.progress_dialog_speed_label.hide()
+        self.progress_dialog_size_label.hide()
+        self.set_busy(True)
+        self.worker_thread = threading.Thread(target=self._manual_delete_worker, args=(snapshot, local, cloud, settings), daemon=True)
+        self.worker_thread.start()
+
+    def _manual_delete_worker(self, snapshot: dict, local: bool, cloud: bool, settings: dict) -> None:
+        try:
+            automatic = bool(snapshot.get("automatic"))
+            if automatic:
+                delete_automatic_save(settings, self.current_game_id, snapshot)
+            else:
+                with manual_copy_lock(self.data_dir, self.current_game_id, snapshot):
+                    if cloud:
+                        delete_manual_snapshot(settings, self.current_game_id, snapshot)
+                    if local:
+                        delete_local_manual_snapshot(self.data_dir, self.current_game_id, snapshot)
+            self.event_queue.put(("manual_deleted", (automatic, cloud and provider_type_from_config(settings) == "onedrive")))
+        except Exception as exc:
+            self.event_queue.put(("manual_error", str(exc)))
+
+    def restore_selected_manual_snapshot(self) -> None:
+        if self.is_busy:
+            return
+        snapshot = self._selected_manual_snapshot()
+        if not snapshot:
+            self._show_warning("未选择存档", "请先选择要应用的存档。")
+            return
+        if not self._confirm_save_action("应用", snapshot, "应用后会覆盖当前本地存档，覆盖前会先备份。"):
+            return
+        if snapshot.get("automatic"):
+            self.start_download(expected_sha256=str(snapshot.get("zip_sha256") or ""), source=snapshot["source_provider"])
+            return
+        source = self._save_cloud_source(snapshot) if not snapshot.get("local_copy") else None
+        if not snapshot.get("local_copy") and not source:
+            return
+        settings = cloud_list_configs(self.config_data, True).get(source) if source else self.config_data
+        if settings is None:
+            return
+        self.manual_operation = "restore"
+        self._show_progress_dialog("恢复手动存档", "准备恢复手动存档...")
+        self.set_busy(True)
+        self.worker_thread = threading.Thread(target=self._manual_restore_worker, args=(snapshot, settings), daemon=True)
+        self.worker_thread.start()
+
+    def _manual_restore_worker(self, snapshot: dict, settings: dict) -> None:
+        try:
+            result = restore_manual_snapshot(
+                settings,
+                self.current_game_id,
+                snapshot,
+                self.data_dir,
+                self._emit_progress,
+            )
+            self.event_queue.put(("manual_restored", result))
+        except Exception as exc:
+            self.event_queue.put(("manual_error", str(exc)))
 
     def clear_log(self) -> None:
         self.log_text.clear()
@@ -2021,9 +2953,12 @@ class GamesCloudSaveApp(QMainWindow):
         self._refresh_action_states()
 
     def refresh_all_info(self) -> None:
+        if self.is_busy:
+            return
         self._save_config()
         self.refresh_local_info()
-        self.refresh_remote_info()
+        self._refresh_action_states()
+        self.refresh_manual_snapshots()
 
     def _refresh_on_startup(self) -> None:
         self._save_config()
@@ -2038,13 +2973,11 @@ class GamesCloudSaveApp(QMainWindow):
             save_dir = Path(self._save_path())
             if not save_dir.exists() or not save_dir.is_dir():
                 self.local_info_cache = None
-                self._set_text(self.local_text, "未读取到本地存档目录。\n请先到设置页选择正确的本地存档目录。")
                 self._refresh_suggestion()
                 return
 
             info = self._build_local_info(save_dir)
             self.local_info_cache = info
-            self._set_text(self.local_text, self._format_info_text(info, side="local"))
             self.append_log("本地存档信息已刷新。")
             self._refresh_suggestion()
         except Exception as exc:
@@ -2054,7 +2987,6 @@ class GamesCloudSaveApp(QMainWindow):
                 self._emit_remote_done()
                 return
             self.local_info_cache = None
-            self._set_text(self.local_text, f"读取本地信息失败：{exc}")
             self.append_log(f"读取本地信息失败：{exc}")
             self._refresh_suggestion()
 
@@ -2090,24 +3022,41 @@ class GamesCloudSaveApp(QMainWindow):
         self.worker_thread = threading.Thread(target=self._upload_worker, daemon=True)
         self.worker_thread.start()
 
-    def start_download(self) -> None:
+    def start_download(self, *, expected_sha256: str = "", source: str | None = None) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             self._show_warning("正在运行", "当前已有任务正在执行，请等待完成。")
             return
-        if not self._validate_all_inputs(show_message=True):
+        if source is None and not self._validate_all_inputs(show_message=True):
             return
 
         self._save_config()
-        self._show_compare_popup("download")
+        settings = cloud_list_configs(self.config_data, True).get(source) if source else self.config_data
+        if settings is None:
+            return
+        name = provider_display_name(provider_type_from_config(settings))
+        if source is None or source == self._provider_type():
+            self._show_compare_popup("download")
         mode_text = "备份本地存档后覆盖"
-        self._show_progress_dialog("下载进度", f"准备从 {self._provider_name()} 下载存档，当前模式：{mode_text}...")
+        self._show_progress_dialog("下载进度", f"准备从 {name} 下载存档，当前模式：{mode_text}...")
         self.set_busy(True)
-        self.set_progress(0, f"准备从 {self._provider_name()} 下载存档，当前模式：{mode_text}...")
+        self.set_progress(0, f"准备从 {name} 下载存档，当前模式：{mode_text}...")
         self.append_log(f"开始下载流程，模式：{mode_text}。")
-        self.worker_thread = threading.Thread(target=self._download_worker, daemon=True)
+        self.worker_thread = threading.Thread(target=self._download_worker, args=(expected_sha256, settings), daemon=True)
         self.worker_thread.start()
 
     def _validate_remote_inputs(self, show_message: bool) -> bool:
+        if self._provider_type() == "onedrive":
+            try:
+                onedrive_client.sync_directory()
+            except RuntimeError as exc:
+                if show_message:
+                    self._show_error("未找到 OneDrive 同步文件夹", str(exc))
+                return False
+            if not self._remote_zip_path():
+                if show_message:
+                    self._show_error("云端存档路径生成失败", "请先为当前游戏填写游戏名称。")
+                return False
+            return True
         token = self._token()
         repo = self._repo()
         remote_path = self._remote_zip_path()
@@ -2142,12 +3091,50 @@ class GamesCloudSaveApp(QMainWindow):
                 event_type, payload = self.event_queue.get_nowait()
                 if event_type == "log":
                     self.append_log(str(payload))
+                elif event_type == "manual_list":
+                    snapshots, errors = payload
+                    self.save_list_status.setText("云端读取失败，仍可查看本地存档。" if errors else "")
+                    self._render_manual_snapshots(snapshots)
+                    self.set_busy(False)
+                    self.worker_thread = None
+                    if errors:
+                        self.status_label.setText(errors[0])
+                elif event_type == "manual_done":
+                    self.set_busy(False)
+                    self.worker_thread = None
+                    self._hide_progress_dialog()
+                    QTimer.singleShot(150, self.refresh_manual_snapshots)
+                    self._show_info("完成", "手动存档已保存到本地。")
+                elif event_type == "manual_deleted":
+                    self._hide_progress_dialog()
+                    self.set_busy(False)
+                    self.worker_thread = None
+                    QTimer.singleShot(150, self.refresh_manual_snapshots)
+                    automatic, onedrive = payload
+                    if automatic:
+                        self.remote_info_cache = None
+                    message = "存档已删除。"
+                    if onedrive:
+                        message = "已从 OneDrive 同步文件夹移除，请等待客户端同步。"
+                    self._show_info("完成", message)
+                elif event_type == "manual_restored":
+                    self.set_busy(False)
+                    self.worker_thread = None
+                    self._hide_progress_dialog()
+                    self.refresh_local_info()
+                    self._show_info("完成", "手动存档已恢复到本地。")
+                elif event_type == "manual_error":
+                    if self.manual_operation == "list":
+                        self.save_list_status.setText("云端读取失败，仍可查看本地存档。")
+                    self.set_busy(False)
+                    self.worker_thread = None
+                    self._hide_progress_dialog()
+                    self._show_error("存档操作失败", str(payload))
                 elif event_type == "progress":
                     percent, status = payload
                     self.set_progress(percent, status)
                 elif event_type == "remote_info":
                     self.remote_info_cache = payload
-                    self._set_text(self.remote_text, self._format_info_text(payload, side="remote"))
                     self._refresh_suggestion()
                     self._show_compare_popup("auto")
                 elif event_type == "remote_done":
@@ -2155,12 +3142,15 @@ class GamesCloudSaveApp(QMainWindow):
                     self.set_progress(100, "云端存档信息读取完成。")
                     self.worker_thread = None
                     self.startup_remote_refresh = False
+                    if self.game_pages.currentIndex() == 1:
+                        self.refresh_manual_snapshots()
                 elif event_type == "remote_error":
                     self.remote_info_cache = None
-                    self._set_text(self.remote_text, str(payload))
                     self._refresh_suggestion()
                     self.set_busy(False)
                     self.worker_thread = None
+                    if self.game_pages.currentIndex() == 1:
+                        self.refresh_manual_snapshots()
                     if self.startup_remote_refresh:
                         self._show_warning(
                             "自动刷新失败",
@@ -2241,15 +3231,16 @@ class GamesCloudSaveApp(QMainWindow):
             self._emit_log(f"上传失败：{exc}")
             self._emit_error(str(exc))
 
-    def _download_worker(self) -> None:
+    def _download_worker(self, expected_sha256: str, settings: dict) -> None:
         try:
             result = download_game(
-                self.config_data,
+                settings,
                 self.current_game_id,
                 self.config_path,
                 self.data_dir,
                 self._emit_progress,
                 self._emit_log,
+                expected_sha256=expected_sha256,
             )
             self._emit_pending_restore_state(result["pending_restore"])
             self._emit_done(str(result["message"]))
@@ -2383,28 +3374,70 @@ class GamesCloudSaveApp(QMainWindow):
         self._save_config()
 
     def _update_pending_restore_ui(self) -> None:
-        pending = self.pending_restore_state
-        self.rollback_backup_button.setVisible(bool(pending))
-        self.rollback_backup_button.setEnabled(bool(pending) and not self.is_busy)
-        self.rollback_backup_button.setToolTip(
-            f"备份时间：{pending.get('created_at', '未知')}" if pending else "当前没有可回退的本地备份"
-        )
         self._refresh_action_states()
 
     def _refresh_action_states(self) -> None:
+        self._update_save_row_highlights()
         upload_state = not self.is_busy
-        download_state = not self.is_busy
-        pending_state = bool(self.pending_restore_state) and (not self.is_busy)
-
         self.upload_button.setEnabled(upload_state)
-        self.download_button.setEnabled(download_state)
-        self.rollback_backup_button.setEnabled(pending_state)
+        self.provider_combo.setEnabled(not self.is_busy)
+        self.all_cloud_check.setEnabled(not self.is_busy)
+        local_selected = self._local_save_selected()
+        self.upload_button.setVisible(local_selected)
+        if hasattr(self, "create_manual_snapshot_button"):
+            self._refresh_manual_creation_state()
+            for button in (self.restore_manual_snapshot_button, self.delete_manual_snapshot_button):
+                button.setVisible(not local_selected)
+                button.setEnabled(upload_state and self._selected_manual_snapshot() is not None)
+            self.refresh_manual_snapshot_button.setEnabled(upload_state)
+
+    def _refresh_manual_save_tip(self) -> None:
+        shortcut = self.manual_hotkey_edit.text().strip() or DEFAULT_MANUAL_HOTKEY
+        self.manual_save_tip.setText(
+            f"日常同步只需自动存档。如需保留多份进度，通过快捷启动器进入游戏后，按 {shortcut} 手动存档。"
+            "\n手动存档，只备份游戏已保存的进度。请先在游戏内保存，或等游戏自动存档完成后再创建副本。"
+        )
+
+    def _refresh_manual_creation_state(self) -> None:
+        self._refresh_rollback_button()
+        button = self.create_manual_snapshot_button
+        button.setVisible(self._local_save_selected())
+        running = button.isVisible() and not self.is_busy and bool(self._current_target_hwnd())
+        remaining = manual_cooldown(self.data_dir, self.current_game_id) if running else 0
+        button.setText(f"创建手动存档（{remaining}秒）" if remaining else "创建手动存档")
+        button.setEnabled(running and not remaining)
+        button.setToolTip("" if running else "请运行当前游戏后再创建手动存档。")
+
+    def _rollback_available(self) -> bool:
+        pending = self.pending_restore_state
+        path = self._save_path()
+        if not pending or not path:
+            return False
+        try:
+            return Path(pending["backup_dir"]).is_dir() and (
+                Path(pending["source_save_dir"]).resolve() == Path(path).resolve()
+            )
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def _refresh_rollback_button(self) -> None:
+        available = self._rollback_available()
+        self.rollback_notice.setVisible(available)
+        self.rollback_backup_button.setEnabled(available and not self.is_busy)
+        self.rollback_backup_button.setToolTip("" if available else "当前没有可回退的本地备份")
 
     def rollback_backup_result(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             self._show_warning("正在运行", "当前已有任务正在执行，请等待完成。")
             return
-        if not self.pending_restore_state:
+        if not self._rollback_available():
+            self._refresh_rollback_button()
+            return
+        backup_time = self.pending_restore_state.get("created_at", "未知")
+        if QMessageBox.question(
+            self, "撤销上次下载", f"备份时间：{backup_time}\n\n此操作会覆盖当前本地存档，恢复为上次下载前的版本，不会修改云端。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes or not self._rollback_available():
             return
         self.set_busy(True)
         self.set_progress(0, "正在回退到下载前的本地副本存档...")
